@@ -1,0 +1,24 @@
+name = "l4va/pilot"
+version = "0.0.1"
+compiler = "v1.1.24"
+plutus = "v3"
+license = "Apache-2.0"
+description = "L4VA Catalyst pilot: Pyth Pro priced vault contracts (USDCx)"
+
+[repository]
+user = "l4va"
+project = "pilot"
+platform = "github"
+
+[[dependencies]]
+name = "aiken-lang/stdlib"
+version = "v3.0.0"
+source = "github"
+
+# Pinned to a commit of main (2026-04-20) for reproducible builds.
+[[dependencies]]
+name = "pyth-network/pyth-lazer-cardano"
+version = "217b5917228b17f015719b27dd616a75ad6bd800"
+source = "github"
+
+[config]

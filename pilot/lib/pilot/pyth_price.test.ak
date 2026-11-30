@@ -50,7 +50,7 @@ fn feed(id: Int, price: Int, exponent: Int) -> Feed {
     market_session: Some(Regular),
     ema_price: None,
     ema_confidence: None,
-    feed_update_timestamp: None,
+    feed_update_timestamp: Some(Some(u64.from_int(1_000_000 * 1000))),
   }
 }
 
@@ -134,6 +134,30 @@ test closed_market_rejected() fail {
 test closed_market_allowed_when_configured() {
   let f = Feed { ..feed(345, 3_125_000, -5), market_session: Some(Closed) }
   feed_price(f, 0, PriceRules { ..rules, reject_closed_market: False }).feed_id == 345
+}
+
+test missing_session_rejected() fail {
+  let f = Feed { ..feed(345, 3_125_000, -5), market_session: None }
+  feed_price(f, 0, rules).feed_id == 345
+}
+
+test missing_session_allowed_when_not_required() {
+  let f = Feed { ..feed(345, 3_125_000, -5), market_session: None }
+  feed_price(f, 0, PriceRules { ..rules, reject_closed_market: False }).feed_id == 345
+}
+
+test missing_feed_update_timestamp_fails() fail {
+  let f = Feed { ..feed(345, 3_125_000, -5), feed_update_timestamp: Some(None) }
+  price_from_updates([update(1_000_000, [f])], 345, range(990_000, 1_010_000), rules).feed_id == 345
+}
+
+test stale_feed_in_fresh_message_fails() fail {
+  let f =
+    Feed {
+      ..feed(345, 3_125_000, -5),
+      feed_update_timestamp: Some(Some(u64.from_int(900_000 * 1000))),
+    }
+  price_from_updates([update(1_000_000, [f])], 345, range(990_000, 1_010_000), rules).feed_id == 345
 }
 
 test non_positive_price_rejected() fail {

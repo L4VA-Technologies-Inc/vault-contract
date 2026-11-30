@@ -509,3 +509,84 @@ test silver_units_counts_all_names() {
     assets.tokens(v, silver),
   ) == 2
 }
+
+// ---------------------------------------------------------------------------
+// Hardening (review 2026-11-30)
+
+fn init_with(s: VaultState) -> Bool {
+  liquid_vault.liquid_vault.mint(
+    seed,
+    Init { initial_vt: s.vt_supply },
+    own,
+    init_tx(True, s.vt_supply, s),
+  )
+}
+
+test init_shared_silver_and_usdcx_policy_fails() fail {
+  init_with(VaultState { ..state(28_000_000), usdcx_policy: silver })
+}
+
+test init_ada_as_silver_fails() fail {
+  init_with(VaultState { ..state(28_000_000), silver_policy: #"" })
+}
+
+test init_vt_named_state_fails() fail {
+  init_with(VaultState { ..state(28_000_000), vt_name: state_name })
+}
+
+test init_fee_to_own_script_fails() fail {
+  init_with(VaultState { ..state(28_000_000), fee_address: script_addr() })
+}
+
+test init_fee_below_floor_fails() fail {
+  init_with(VaultState { ..state(28_000_000), fee_bps: 0 })
+}
+
+test admin_fee_to_own_script_fails() fail {
+  let next = VaultState { ..state(supply), fee_address: script_addr() }
+  spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
+}
+
+test admin_cannot_switch_off_closed_market_guard() fail {
+  let next =
+    VaultState {
+      ..state(supply),
+      rules: PriceRules { ..rules(), reject_closed_market: False },
+    }
+  spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
+}
+
+test admin_can_switch_on_closed_market_guard() {
+  let loose =
+    VaultState {
+      ..state(supply),
+      rules: PriceRules { ..rules(), reject_closed_market: False },
+    }
+  let tx =
+    Transaction {
+      ..transaction.placeholder,
+      inputs: [treasury_in(loose, treasury_value(2, usdcx_held))],
+      outputs: [treasury_out(state(supply), treasury_value(2, usdcx_held))],
+      extra_signatories: [admin_key],
+    }
+  spend(Admin, tx)
+}
+
+test admin_fee_below_floor_fails() fail {
+  let next = VaultState { ..state(supply), fee_bps: 0 }
+  spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
+}
+
+test buy_attaching_reference_script_to_treasury_fails() fail {
+  let deposit = 100_000_000
+  let tx = buy_tx(deposit, expected_vt(deposit), deposit / 100, state(supply))
+  expect [t, ..rest] = tx.outputs
+  let script: ByteArray = #"deadbeef"
+  spend(
+    Buy,
+    Transaction {
+      ..tx,
+      outputs: [Output { ..t, reference_script: Some(script) }, ..rest],
+    },
+  )
+}

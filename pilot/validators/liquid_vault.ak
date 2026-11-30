@@ -24,11 +24,15 @@ use pilot/pyth_price.{PriceRules}
 /// Asset name of the state NFT ("state").
 pub const state_name: AssetName = "state"
 
-/// Upper bound for the protocol fee: 5%.
+/// Bounds for the protocol fee: 0.1% .. 5%. The floor keeps short-window
+/// price picking (see max_price_age_ms) unprofitable.
 pub const max_fee_bps = 500
 
+pub const min_fee_bps = 10
+
 /// Hard limits on price freshness rules (also enforced at Init).
-pub const max_price_age_ms = 120_000
+/// Kept short: within this window a buyer can pick among signed prices.
+pub const max_price_age_ms = 60_000
 
 pub const max_validity_ms = 600_000
 
@@ -81,6 +85,16 @@ validator liquid_vault(seed: OutputReference) {
           valid_fee(state.fee_bps),
           state.oz_num > 0,
           state.oz_den > 0,
+          // Silver and USDCx must be distinct, real policies: NAV counts
+          // every unit of silver_policy as silver.
+          state.silver_policy != state.usdcx_policy,
+          state.silver_policy != #"",
+          state.usdcx_policy != #"",
+          state.silver_policy != policy_id,
+          state.usdcx_policy != policy_id,
+          state.vt_name != state_name,
+          !is_own_address(state.fee_address, policy_id),
+          output.reference_script == None,
           state.rules.max_age_ms > 0,
           state.rules.max_age_ms <= max_price_age_ms,
           state.rules.max_validity_ms > 0,
@@ -115,13 +129,17 @@ validator liquid_vault(seed: OutputReference) {
     expect Some(state) = datum
 
     if !is_treasury(input.output, own_hash) {
-      // Stray UTxO sent to the script: only the admin can clear it.
+      // Stray UTxO (no state NFT) sent to the script: spendable by the key named
+      // in its own datum, i.e. whoever sent it. Not the vault admin, and it can
+      // never sit next to the treasury (one script input per treasury tx).
       list.has(self.extra_signatories, state.admin)
     } else {
       // Exactly one input and one output at our address.
       expect [_] = list.filter(self.inputs, fn(i) { is_at(i.output, own_hash) })
       expect [out] = list.filter(self.outputs, fn(o) { is_at(o, own_hash) })
       expect out.address == input.output.address
+      // No reference script on the treasury: it would raise the next tx's fee.
+      expect out.reference_script == None
       expect InlineDatum(raw) = out.datum
       expect next: VaultState = raw
       expect assets.quantity_of(out.value, own_hash, state_name) == 1
@@ -130,6 +148,9 @@ validator liquid_vault(seed: OutputReference) {
         Admin -> and {
             list.has(self.extra_signatories, state.admin),
             valid_fee(next.fee_bps),
+            !is_own_address(next.fee_address, own_hash),
+            // The closed-market guard can be switched on, never off.
+            next.rules.reject_closed_market || !state.rules.reject_closed_market,
             // Economic fields are frozen.
             next.vt_name == state.vt_name,
             next.vt_supply == state.vt_supply,
@@ -239,7 +260,11 @@ fn is_treasury(output: Output, hash: PolicyId) -> Bool {
 }
 
 fn valid_fee(bps: Int) -> Bool {
-  bps >= 0 && bps <= max_fee_bps
+  bps >= min_fee_bps && bps <= max_fee_bps
+}
+
+fn is_own_address(address: Address, hash: ByteArray) -> Bool {
+  address.payment_credential == Script(hash)
 }
 
 /// Total units of the silver policy held (each unit = oz_num/oz_den ounces).

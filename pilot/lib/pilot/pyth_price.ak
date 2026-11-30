@@ -29,8 +29,9 @@ pub type PriceRules {
   /// Widest acceptable tx validity range. Together with max_age_ms this caps
   /// how stale a price can be at the moment the tx lands.
   max_validity_ms: Int,
-  /// Reject feeds whose market session is reported as Closed
-  /// (metals stop trading at weekends).
+  /// Require the market session in the update and reject Closed
+  /// (metals stop trading at weekends). The session must be present:
+  /// the property set of an update is chosen by whoever requests it.
   reject_closed_market: Bool,
 }
 
@@ -100,12 +101,15 @@ pub fn feed_price(feed: Feed, ts_ms: Int, rules: PriceRules) -> Price {
   expect Some(Some(raw)) = feed.price
   expect raw > 0
   expect Some(exponent) = feed.exponent
-  let closed =
-    when feed.market_session is {
-      Some(Closed) -> True
-      _ -> False
+  expect
+    if rules.reject_closed_market {
+      when feed.market_session is {
+        Some(Closed) | None -> False
+        _ -> True
+      }
+    } else {
+      True
     }
-  expect !(rules.reject_closed_market && closed)
   expect Some(scale) = rational.from_int(10) |> rational.pow(exponent)
   Price {
     feed_id: u32.as_int(feed.feed_id),
@@ -123,6 +127,10 @@ pub fn price_from_updates(
 ) -> Price {
   expect Some((feed, ts_ms)) = find_feed(updates, feed_id)
   expect is_fresh(ts_ms, range, rules)
+  // A fresh message can still carry a stale price (publishers stopped):
+  // the feed's own update time must be present and fresh too.
+  expect Some(Some(feed_ts_us)) = feed.feed_update_timestamp
+  expect is_fresh(u64.as_int(feed_ts_us) / 1000, range, rules)
   feed_price(feed, ts_ms, rules)
 }
 

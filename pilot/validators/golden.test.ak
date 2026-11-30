@@ -34,7 +34,7 @@ fn golden_state() -> VaultState {
         ),
       ),
     },
-    paused: False,
+    paused_until: 0,
   }
 }
 

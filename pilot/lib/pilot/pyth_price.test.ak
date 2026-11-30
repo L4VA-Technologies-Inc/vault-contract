@@ -6,6 +6,7 @@ use cardano/assets
 use cardano/transaction.{
   InlineDatum, Input, Output, OutputReference, Transaction, Withdraw,
 }
+use pilot/testkit
 use pilot/pyth_price.{
   PriceRules, feed_price, find_feed, get_price, is_fresh, price_from_updates,
   silver_usd, usd_to_lovelace, usd_to_stable_units, value_for_redeem,
@@ -43,7 +44,7 @@ fn feed(id: Int, price: Int, exponent: Int) -> Feed {
     best_ask_price: None,
     publisher_count: None,
     exponent: Some(exponent),
-    confidence: None,
+    confidence: Some(Some(1000)),
     funding_rate: None,
     funding_timestamp: None,
     funding_rate_interval: None,
@@ -280,11 +281,57 @@ fn pyth_tx(with_state: Bool, with_withdraw: Bool, lower: Int, upper: Int) {
   }
 }
 
-test reads_btc_from_real_update() {
+test library_sample_without_confidence_is_rejected() fail {
   let tx = pyth_tx(True, True, signed_ts_ms - 10_000, signed_ts_ms + 10_000)
-  let btc = get_price(tx, 1, rules)
-  // 69508.70 USD (floor)
-  rational.floor(btc.value) == 69508
+  // The library sample has no confidence property: refused.
+  get_price(tx, 1, rules).feed_id == 1
+}
+
+fn crafted_tx(msg: ByteArray, lower: Int, upper: Int) {
+  let redeemer: Data = [msg]
+  Transaction {
+    ..transaction.placeholder,
+    reference_inputs: [pyth_state_input()],
+    redeemers: [Pair(Withdraw(Script(withdraw_hash)), redeemer)],
+    validity_range: range(lower, upper),
+  }
+}
+
+test reads_crafted_update_with_band() {
+  let msg = testkit.message(signed_ts_ms, [testkit.feed(345, 3_125_000, -5, 31_250, signed_ts_ms)])
+  let p = get_price(crafted_tx(msg, signed_ts_ms - 10_000, signed_ts_ms + 10_000), 345, rules)
+  expect Some(v) = rational.new(125, 4)
+  expect Some(c) = rational.new(3125, 10_000)
+  and {
+    rational.compare(p.value, v) == Equal,
+    rational.compare(p.confidence, c) == Equal,
+    rational.compare(pyth_price.price_high(p), rational.add(v, c)) == Equal,
+    rational.compare(pyth_price.price_low(p), rational.sub(v, c)) == Equal,
+  }
+}
+
+test zero_confidence_is_accepted() {
+  let msg = testkit.message(signed_ts_ms, [testkit.feed(345, 3_125_000, -5, 0, signed_ts_ms)])
+  let p = get_price(crafted_tx(msg, signed_ts_ms - 10_000, signed_ts_ms + 10_000), 345, rules)
+  rational.compare(p.confidence, rational.zero) == Equal
+}
+
+test too_wide_confidence_fails() fail {
+  // 3% of the price, above the 2% cap
+  let msg = testkit.message(signed_ts_ms, [testkit.feed(345, 3_125_000, -5, 93_750, signed_ts_ms)])
+  get_price(crafted_tx(msg, signed_ts_ms - 10_000, signed_ts_ms + 10_000), 345, rules).feed_id == 345
+}
+
+test omitted_confidence_fails() fail {
+  let f = testkit.TestFeed { ..testkit.feed(345, 3_125_000, -5, 0, signed_ts_ms), with_conf: False }
+  let msg = testkit.message(signed_ts_ms, [f])
+  get_price(crafted_tx(msg, signed_ts_ms - 10_000, signed_ts_ms + 10_000), 345, rules).feed_id == 345
+}
+
+test crafted_closed_session_fails() fail {
+  let f = testkit.TestFeed { ..testkit.feed(345, 3_125_000, -5, 0, signed_ts_ms), session: 4 }
+  let msg = testkit.message(signed_ts_ms, [f])
+  get_price(crafted_tx(msg, signed_ts_ms - 10_000, signed_ts_ms + 10_000), 345, rules).feed_id == 345
 }
 
 test real_update_too_old_fails() fail {

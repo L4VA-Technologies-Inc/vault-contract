@@ -8,6 +8,7 @@ use cardano/transaction.{
 }
 use liquid_vault.{Admin, Buy, Init, Redeem, Trade, VaultState, state_name}
 use pilot/pyth_price.{PriceRules}
+use pilot/testkit
 use pyth.{Governance, Pyth}
 
 // ---------------------------------------------------------------------------
@@ -33,10 +34,16 @@ const treasury_ref = OutputReference { transaction_id: #"7e", output_index: 0 }
 
 // Signed Pyth update from the library tests; feed 1 (BTC/USD = 69508.70...)
 // stands in for XAG/USD here. Timestamp 1772613309000 ms.
-const signed_update =
-  #"b9011a82db446efb9cf488be308398477ab37d650aeb3e06ad7e2424c31a97b4e318026486f544c2bbe17f85a3a158a4c8b628fa078066d7880b6bfbff8278139bf8e40380efc1f480c5615af3fb673d42287e993da9fbc3506b6e41dfa32950820c2e6cfe0075d3c79340699bb22e4c06000303010000000b00529a23605206000001b10d6c5e520600000280ba0b635206000004f8ff0600070008000900000a0008aa99440600000b20e4d495440600000c0140699bb22e4c0600020000000b00644c6fde2e0000000188a660de2e000000028a17ddde2e00000004f8ff0600070008000900000ae01c1a742e0000000b8898ec732e0000000c0140699bb22e4c0600700000000b00593e2c755106000001000000000000000002000000000000000004f4ff0601d809000000000000070129229ab22e4c0600080100209db4060000000900000a00000000000000000b00000000000000000c0140699bb22e4c0600"
 
 const ts = 1772613309000
+
+const btc_raw = 6_950_870_030_930
+
+// Crafted Pyth message: feed 1 at the BTC sample price (stands in for XAG/USD),
+// regular session, zero confidence (so buy and redeem use the same price).
+fn signed_update() -> ByteArray {
+  testkit.message(ts, [testkit.feed(1, btc_raw, -8, 0, ts)])
+}
 
 fn script_addr() -> Address {
   Address { payment_credential: Script(own), stake_credential: None }
@@ -69,7 +76,7 @@ fn state(supply: Int) -> VaultState {
     rules: rules(),
     fee_bps: 100,
     fee_address: key_addr(#"fee0"),
-    paused: False,
+    paused_until: 0,
   }
 }
 
@@ -150,7 +157,7 @@ fn trade_tx(
   mint: Value,
   signers: List<ByteArray>,
 ) -> Transaction {
-  let redeemer: Data = [signed_update]
+  let redeemer: Data = [signed_update()]
   Transaction {
     ..transaction.placeholder,
     inputs: inputs,
@@ -227,7 +234,7 @@ test buy_without_fee_fails() fail {
 
 test buy_when_paused_fails() fail {
   let deposit = 100_000_000
-  let s = VaultState { ..state(supply), paused: True }
+  let s = VaultState { ..state(supply), paused_until: ts + 3_600_000 }
   spend(Buy, buy_tx(deposit, expected_vt(deposit), deposit / 100, s))
 }
 
@@ -359,6 +366,7 @@ fn admin_tx(next: VaultState, v_out: Value, signers: List<ByteArray>) -> Transac
   let s = state(supply)
   Transaction {
     ..transaction.placeholder,
+    validity_range: window(ts - 10_000, ts + 10_000),
     inputs: [treasury_in(s, treasury_value(2, usdcx_held))],
     outputs: [treasury_out(next, v_out)],
     extra_signatories: signers,
@@ -366,12 +374,13 @@ fn admin_tx(next: VaultState, v_out: Value, signers: List<ByteArray>) -> Transac
 }
 
 test admin_can_pause_and_change_fee() {
-  let next = VaultState { ..state(supply), paused: True, fee_bps: 50 }
+  let next =
+    VaultState { ..state(supply), paused_until: ts + 3 * 86_400_000, fee_bps: 50 }
   spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
 }
 
 test admin_without_signature_fails() fail {
-  let next = VaultState { ..state(supply), paused: True }
+  let next = VaultState { ..state(supply), paused_until: ts + 3_600_000 }
   spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), []))
 }
 
@@ -568,6 +577,7 @@ test admin_can_switch_on_closed_market_guard() {
       inputs: [treasury_in(loose, treasury_value(2, usdcx_held))],
       outputs: [treasury_out(state(supply), treasury_value(2, usdcx_held))],
       extra_signatories: [admin_key],
+      validity_range: window(ts - 10_000, ts + 10_000),
     }
   spend(Admin, tx)
 }
@@ -589,4 +599,121 @@ test buy_attaching_reference_script_to_treasury_fails() fail {
       outputs: [Output { ..t, reference_script: Some(script) }, ..rest],
     },
   )
+}
+
+// ---------------------------------------------------------------------------
+// Confidence band and bounded pauses
+
+const band_conf = 6_950_870_030
+
+// 0.1% confidence: buys priced at price + conf.
+fn banded_tx(tx: Transaction) -> Transaction {
+  let redeemer: Data = [testkit.message(ts, [testkit.feed(1, btc_raw, -8, band_conf, ts)])]
+  Transaction { ..tx, redeemers: [Pair(Withdraw(Script(pyth_withdraw)), redeemer)] }
+}
+
+fn nav_at_raw(raw: Int) {
+  expect Some(px) = rational.new(raw, 100_000_000)
+  expect Some(held) = rational.new(usdcx_held, 1_000_000)
+  rational.add(rational.mul(rational.from_int(2), px), held)
+}
+
+fn vt_at_raw(deposit: Int, raw: Int) -> Int {
+  expect Some(dep) = rational.new(deposit, 1_000_000)
+  pyth_price.vt_for_deposit(dep, nav_at_raw(raw), supply)
+}
+
+test buy_is_priced_at_top_of_band() {
+  let deposit = 100_000_000
+  let vt = vt_at_raw(deposit, btc_raw + band_conf)
+  vt < vt_at_raw(deposit, btc_raw) && spend(
+    Buy,
+    banded_tx(buy_tx(deposit, vt, deposit / 100, state(supply))),
+  )
+}
+
+test buy_at_mid_price_with_band_fails() fail {
+  let deposit = 100_000_000
+  spend(Buy, banded_tx(buy_tx(deposit, vt_at_raw(deposit, btc_raw), deposit / 100, state(supply))))
+}
+
+test redeem_is_priced_at_bottom_of_band() {
+  let burn = 1_000_000
+  let gross =
+    pyth_price.value_for_redeem(burn, nav_at_raw(btc_raw - band_conf), supply)
+      |> pyth_price.usd_to_stable_units(6)
+  spend(Redeem, banded_tx(redeem_tx(burn, gross, gross / 100)))
+}
+
+test redeem_at_mid_price_with_band_fails() fail {
+  let burn = 1_000_000
+  let gross = redeem_gross(burn)
+  spend(Redeem, banded_tx(redeem_tx(burn, gross, gross / 100)))
+}
+
+fn admin_pause_tx(current: Int, next: Int, at: Int) -> Transaction {
+  let s = VaultState { ..state(supply), paused_until: current }
+  Transaction {
+    ..transaction.placeholder,
+    inputs: [treasury_in(s, treasury_value(2, usdcx_held))],
+    outputs: [
+      treasury_out(VaultState { ..s, paused_until: next }, treasury_value(2, usdcx_held)),
+    ],
+    extra_signatories: [admin_key],
+    validity_range: window(at - 10_000, at + 10_000),
+  }
+}
+
+const day = 86_400_000
+
+test pause_up_to_seven_days() {
+  spend(Admin, admin_pause_tx(0, ts + 7 * day, ts))
+}
+
+test pause_longer_than_seven_days_fails() fail {
+  spend(Admin, admin_pause_tx(0, ts + 7 * day + 20_000, ts))
+}
+
+test extending_an_active_pause_fails() fail {
+  spend(Admin, admin_pause_tx(ts + day, ts + 5 * day, ts))
+}
+
+test unpause_records_the_end_time() {
+  // window(at - 10_000, ..): lower bound = ts - 10_000
+  spend(Admin, admin_pause_tx(ts + 5 * day, ts - 10_000, ts))
+}
+
+test unpause_to_zero_fails() fail {
+  // would erase the cooldown and allow back-to-back pauses
+  spend(Admin, admin_pause_tx(ts + 5 * day, 0, ts))
+}
+
+test unpause_when_not_paused_fails() fail {
+  spend(Admin, admin_pause_tx(ts - 2 * day, ts - 10_000, ts))
+}
+
+test pause_ending_inside_window_fails() fail {
+  spend(Admin, admin_pause_tx(0, ts + 5_000, ts))
+}
+
+test new_pause_within_cooldown_fails() fail {
+  // previous pause ended 1 hour ago
+  spend(Admin, admin_pause_tx(ts - 3_600_000, ts + day, ts))
+}
+
+test new_pause_after_cooldown() {
+  spend(Admin, admin_pause_tx(ts - day - 20_000, ts + day, ts))
+}
+
+test buy_after_pause_ended() {
+  let deposit = 100_000_000
+  let s = VaultState { ..state(supply), paused_until: ts - 20_000 }
+  spend(Buy, buy_tx(deposit, expected_vt(deposit), deposit / 100, s))
+}
+
+test buy_window_overlapping_pause_end_fails() fail {
+  // pause ends inside the tx validity window
+  let deposit = 100_000_000
+  let s = VaultState { ..state(supply), paused_until: ts }
+  spend(Buy, buy_tx(deposit, expected_vt(deposit), deposit / 100, s))
 }

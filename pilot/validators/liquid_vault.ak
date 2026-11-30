@@ -30,6 +30,13 @@ pub const max_fee_bps = 500
 
 pub const min_fee_bps = 10
 
+/// A pause lasts at most 7 days, and a new pause can only start 24 hours
+/// after the previous one ended: the admin (or governance) cannot freeze
+/// redeems indefinitely.
+pub const max_pause_ms = 604_800_000
+
+pub const pause_cooldown_ms = 86_400_000
+
 /// Hard limits on price freshness rules (also enforced at Init).
 /// Kept short: within this window a buyer can pick among signed prices.
 pub const max_price_age_ms = 60_000
@@ -52,7 +59,8 @@ pub type VaultState {
   rules: PriceRules,
   fee_bps: Int,
   fee_address: Address,
-  paused: Bool,
+  /// Trading is paused until this POSIX time (ms); 0 or any past time = open.
+  paused_until: Int,
 }
 
 pub type MintAction {
@@ -81,7 +89,7 @@ validator liquid_vault(seed: OutputReference) {
         and {
           initial_vt > 0,
           state.vt_supply == initial_vt,
-          !state.paused,
+          state.paused_until == 0,
           valid_fee(state.fee_bps),
           state.oz_num > 0,
           state.oz_den > 0,
@@ -151,6 +159,7 @@ validator liquid_vault(seed: OutputReference) {
             !is_own_address(next.fee_address, own_hash),
             // The closed-market guard can be switched on, never off.
             next.rules.reject_closed_market || !state.rules.reject_closed_market,
+            valid_pause_change(state.paused_until, next.paused_until, self),
             // Economic fields are frozen.
             next.vt_name == state.vt_name,
             next.vt_supply == state.vt_supply,
@@ -178,7 +187,9 @@ validator liquid_vault(seed: OutputReference) {
             assets.tokens(self.mint, own_hash) == dict.empty,
           }
         Buy | Redeem -> {
-          expect !state.paused
+          // The whole validity window must be after the pause.
+          let (lower, _) = pyth_price.validity_bounds(self.validity_range)
+          expect lower >= state.paused_until
           let usdcx_in =
             assets.quantity_of(
               input.output.value,
@@ -207,12 +218,16 @@ validator liquid_vault(seed: OutputReference) {
               oz_per_unit,
             )
           expect Some(usdcx_usd) = rational.new(usdcx_in, usdcx_unit)
-          let nav = rational.add(pyth_price.silver_usd(silver_oz, xag), usdcx_usd)
+          // Confidence band: buys are priced at the top of Pyth's interval,
+          // redeems at the bottom, so price uncertainty never favours the user.
+          let nav_at =
+            fn(px) { rational.add(rational.mul(silver_oz, px), usdcx_usd) }
 
           when action is {
             Buy -> {
               let deposit = usdcx_out - usdcx_in
               expect Some(deposit_usd) = rational.new(deposit, usdcx_unit)
+              let nav = nav_at(pyth_price.price_high(xag))
               let vt_out = pyth_price.vt_for_deposit(deposit_usd, nav, state.vt_supply)
               let fee = deposit * state.fee_bps / 10_000
               and {
@@ -226,6 +241,7 @@ validator liquid_vault(seed: OutputReference) {
             _ -> {
               let burned = -minted
               expect burned > 0
+              let nav = nav_at(pyth_price.price_low(xag))
               let gross =
                 pyth_price.value_for_redeem(burned, nav, state.vt_supply)
                   |> pyth_price.usd_to_stable_units(6)
@@ -261,6 +277,28 @@ fn is_treasury(output: Output, hash: PolicyId) -> Bool {
 
 fn valid_fee(bps: Int) -> Bool {
   bps >= min_fee_bps && bps <= max_fee_bps
+}
+
+/// Pause rules (lower/upper = tx validity bounds):
+///  * keep the value unchanged: always;
+///  * end an active pause early: only by setting it to `lower`, so the end of
+///    the pause (and the cooldown after it) is recorded, never erased;
+///  * start a new pause: it ends within max_pause_ms of the tx and starts at
+///    least pause_cooldown_ms after the previous pause ended.
+fn valid_pause_change(current: Int, next: Int, self: Transaction) -> Bool {
+  let (lower, upper) = pyth_price.validity_bounds(self.validity_range)
+  or {
+    next == current,
+    and {
+      current > lower,
+      next == lower,
+    },
+    and {
+      next > upper,
+      next <= upper + max_pause_ms,
+      lower >= current + pause_cooldown_ms,
+    },
+  }
 }
 
 fn is_own_address(address: Address, hash: ByteArray) -> Bool {

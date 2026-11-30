@@ -35,11 +35,29 @@ pub type PriceRules {
   reject_closed_market: Bool,
 }
 
+/// Widest confidence interval accepted, relative to the price (2%).
+/// Wider means a dislocated market: no trading on such a price.
+pub const max_conf_bps = 200
+
 /// One verified price: value = price * 10^exponent, in quote currency (USD).
+/// `confidence` is Pyth's confidence interval in the same unit.
 pub type Price {
   feed_id: Int,
   value: Rational,
+  confidence: Rational,
   timestamp_ms: Int,
+}
+
+/// Upper edge of the confidence band: used when a user buys VT.
+pub fn price_high(p: Price) -> Rational {
+  rational.add(p.value, p.confidence)
+}
+
+/// Lower edge of the confidence band: used when a user redeems VT.
+pub fn price_low(p: Price) -> Rational {
+  let low = rational.sub(p.value, p.confidence)
+  expect rational.compare(low, rational.zero) == Greater
+  low
 }
 
 /// Returns the finite (lower, upper) bounds of the validity range in ms.
@@ -110,10 +128,25 @@ pub fn feed_price(feed: Feed, ts_ms: Int, rules: PriceRules) -> Price {
     } else {
       True
     }
+  // The confidence property must be present (the requester picks properties,
+  // so an absent one would silently remove the band). Zero is encoded as None.
+  expect Some(conf_opt) = feed.confidence
+  let conf =
+    when conf_opt is {
+      Some(c) ->
+        if c < 0 {
+          -c
+        } else {
+          c
+        }
+      None -> 0
+    }
+  expect conf * 10_000 <= raw * max_conf_bps
   expect Some(scale) = rational.from_int(10) |> rational.pow(exponent)
   Price {
     feed_id: u32.as_int(feed.feed_id),
     value: rational.from_int(raw) |> rational.mul(scale),
+    confidence: rational.from_int(conf) |> rational.mul(scale),
     timestamp_ms: ts_ms,
   }
 }

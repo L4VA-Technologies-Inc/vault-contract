@@ -1,6 +1,8 @@
 use aiken/cbor
 use cardano/address.{Address, Inline, Script, VerificationKey}
-use liquid_vault.{Admin, Buy, Init, Redeem, Trade, VaultState}
+use liquid_vault.{
+  Admin, Buy, Init, Rebalance, RebalanceRules, Redeem, Trade, VaultState,
+}
 use pilot/pyth_price.{PriceRules}
 
 // Golden CBOR vectors for the off-chain codec (l4va-api catalyst-pilot/vault/liquid-vault.codec.spec.ts).
@@ -35,6 +37,13 @@ fn golden_state() -> VaultState {
       ),
     },
     paused_until: 0,
+    rebalance: RebalanceRules {
+      max_trade_bps: 2500,
+      max_slippage_bps: 100,
+      min_gap_ms: 86400000,
+      min_reserve_bps: 1000,
+    },
+    last_rebalance_ms: 0,
   }
 }
 
@@ -43,6 +52,7 @@ test golden_vectors() {
   trace @"buy": cbor.serialise(Buy)
   trace @"redeem": cbor.serialise(Redeem)
   trace @"admin": cbor.serialise(Admin)
+  trace @"rebalance": cbor.serialise(Rebalance)
   trace @"init": cbor.serialise(Init { initial_vt: 28000000 })
   trace @"trade": cbor.serialise(Trade)
   trace @"script_addr": cbor.serialise(

@@ -11,11 +11,14 @@
 //// Redeem: user burns VT, receives floor(vt x NAV / supply) USDCx minus fee,
 ////         limited to the USDCx the treasury holds.
 //// Admin:  pause, fee, price rules, admin key. Admin can never move assets.
+//// Rebalance (v4): governance-approved swap of silver <-> USDCx with a
+////         counterparty, priced against the Pyth mid price inside the tx. Size, slippage,
+////         frequency and the USDCx redeem reserve are capped by the datum.
 
 use aiken/collection/dict
 use aiken/collection/list
 use aiken/crypto.{VerificationKeyHash}
-use aiken/math/rational
+use aiken/math/rational.{Rational}
 use cardano/address.{Address, Script}
 use cardano/assets.{AssetName, PolicyId, Value}
 use cardano/transaction.{InlineDatum, Input, Output, OutputReference, Transaction}
@@ -45,6 +48,26 @@ pub const max_validity_ms = 600_000
 
 const usdcx_unit = 1_000_000
 
+/// Hard bounds on the rebalance rules (Init and Admin): one trade is at most
+/// half of NAV, slippage at most 5%, trades at least one hour apart.
+pub const max_trade_bps_cap = 5_000
+
+pub const max_slippage_bps_cap = 500
+
+pub const min_rebalance_gap_floor_ms = 3_600_000
+
+/// Limits of the Rebalance action. Admin may only tighten them.
+pub type RebalanceRules {
+  /// Max value of one trade, bps of NAV (mid price, before the trade).
+  max_trade_bps: Int,
+  /// Max distance from the Pyth band edge, bps.
+  max_slippage_bps: Int,
+  /// Min time between two rebalances, ms.
+  min_gap_ms: Int,
+  /// After a silver purchase, USDCx held must stay >= this share of NAV, bps.
+  min_reserve_bps: Int,
+}
+
 pub type VaultState {
   admin: VerificationKeyHash,
   vt_name: AssetName,
@@ -61,6 +84,9 @@ pub type VaultState {
   fee_address: Address,
   /// Trading is paused until this POSIX time (ms); 0 or any past time = open.
   paused_until: Int,
+  rebalance: RebalanceRules,
+  /// Lower validity bound of the last Rebalance tx (0 = never).
+  last_rebalance_ms: Int,
 }
 
 pub type MintAction {
@@ -74,6 +100,7 @@ pub type SpendAction {
   Buy
   Redeem
   Admin
+  Rebalance
 }
 
 validator liquid_vault(seed: OutputReference) {
@@ -115,6 +142,8 @@ validator liquid_vault(seed: OutputReference) {
           ),
           assets.quantity_of(output.value, policy_id, state_name) == 1,
           silver_units(output.value, state.silver_policy) > 0,
+          valid_rebalance_rules(state.rebalance),
+          state.last_rebalance_ms == 0,
         }
       }
       Trade -> and {
@@ -176,6 +205,10 @@ validator liquid_vault(seed: OutputReference) {
             next.rules.max_age_ms <= max_price_age_ms,
             next.rules.max_validity_ms > 0,
             next.rules.max_validity_ms <= max_validity_ms,
+            // Rebalance limits can only get stricter; the counter is not admin's.
+            valid_rebalance_rules(next.rebalance),
+            tightens(state.rebalance, next.rebalance),
+            next.last_rebalance_ms == state.last_rebalance_ms,
             // Assets stay; extra ADA is fine.
             assets.without_lovelace(out.value) == assets.without_lovelace(
               input.output.value,
@@ -186,6 +219,88 @@ validator liquid_vault(seed: OutputReference) {
             // No VT minted or burned.
             assets.tokens(self.mint, own_hash) == dict.empty,
           }
+        Rebalance -> {
+          let (lower, _) = pyth_price.validity_bounds(self.validity_range)
+          let r = state.rebalance
+          let silver_in = silver_units(input.output.value, state.silver_policy)
+          let silver_out = silver_units(out.value, state.silver_policy)
+          let usdcx_in =
+            assets.quantity_of(
+              input.output.value,
+              state.usdcx_policy,
+              state.usdcx_name,
+            )
+          let usdcx_out =
+            assets.quantity_of(out.value, state.usdcx_policy, state.usdcx_name)
+          let d_silver = silver_out - silver_in
+          let d_usdcx = usdcx_out - usdcx_in
+
+          let xag = pyth_price.get_price(self, state.xag_feed, state.rules)
+          let mid = xag.value
+          let oz_of = fn(units) { oz(units, state) }
+          let nav_before =
+            rational.add(rational.mul(oz_of(silver_in), mid), usd(usdcx_in))
+          let traded_oz =
+            if d_silver < 0 {
+              oz_of(-d_silver)
+            } else {
+              oz_of(d_silver)
+            }
+          let price_ok =
+            if d_silver > 0 {
+              // Vault buys silver: pays at most mid + slippage, and keeps
+              // the redeem reserve. Mid, not the band edge: a wide band
+              // must never give the counterparty extra room.
+              let nav_after =
+                rational.add(rational.mul(oz_of(silver_out), mid), usd(usdcx_out))
+              and {
+                d_usdcx < 0,
+                rational.compare(
+                  usd(-d_usdcx),
+                  rational.mul(traded_oz, mid)
+                    |> times_bps(10_000 + r.max_slippage_bps),
+                ) != Greater,
+                rational.compare(
+                  usd(usdcx_out),
+                  times_bps(nav_after, r.min_reserve_bps),
+                ) != Less,
+              }
+            } else {
+              // Vault sells silver: receives at least mid - slippage.
+              and {
+                d_silver < 0,
+                d_usdcx > 0,
+                rational.compare(
+                  usd(d_usdcx),
+                  rational.mul(traded_oz, mid)
+                    |> times_bps(10_000 - r.max_slippage_bps),
+                ) != Less,
+              }
+            }
+          and {
+            list.has(self.extra_signatories, state.admin),
+            // No rebalancing while the vault is paused.
+            lower >= state.paused_until,
+            lower >= state.last_rebalance_ms + r.min_gap_ms,
+            next == VaultState { ..state, last_rebalance_ms: lower },
+            // Only silver and USDCx move; no VT minted or burned.
+            assets.tokens(self.mint, own_hash) == dict.empty,
+            strip_traded(out.value, state) == strip_traded(
+              input.output.value,
+              state,
+            ),
+            assets.lovelace_of(out.value) >= assets.lovelace_of(
+              input.output.value,
+            ),
+            silver_out >= 1,
+            // Size cap at mid price, against NAV before the trade.
+            rational.compare(
+              rational.mul(traded_oz, mid),
+              times_bps(nav_before, r.max_trade_bps),
+            ) != Greater,
+            price_ok,
+          }
+        }
         Buy | Redeem -> {
           // The whole validity window must be after the pause.
           let (lower, _) = pyth_price.validity_bounds(self.validity_range)
@@ -299,6 +414,60 @@ fn valid_pause_change(current: Int, next: Int, self: Transaction) -> Bool {
       lower >= current + pause_cooldown_ms,
     },
   }
+}
+
+fn valid_rebalance_rules(r: RebalanceRules) -> Bool {
+  and {
+    r.max_trade_bps > 0,
+    r.max_trade_bps <= max_trade_bps_cap,
+    r.max_slippage_bps >= 0,
+    r.max_slippage_bps <= max_slippage_bps_cap,
+    r.min_gap_ms >= min_rebalance_gap_floor_ms,
+    r.min_reserve_bps >= 0,
+    r.min_reserve_bps <= 10_000,
+  }
+}
+
+/// `next` is at least as strict as `current` on every limit.
+fn tightens(current: RebalanceRules, next: RebalanceRules) -> Bool {
+  and {
+    next.max_trade_bps <= current.max_trade_bps,
+    next.max_slippage_bps <= current.max_slippage_bps,
+    next.min_gap_ms >= current.min_gap_ms,
+    next.min_reserve_bps >= current.min_reserve_bps,
+  }
+}
+
+/// Ounces held in `units` of silver.
+fn oz(units: Int, state: VaultState) -> Rational {
+  expect Some(per_unit) = rational.new(state.oz_num, state.oz_den)
+  rational.mul(rational.from_int(units), per_unit)
+}
+
+/// USD value of USDCx base units (1:1 peg).
+fn usd(units: Int) -> Rational {
+  expect Some(u) = rational.new(units, usdcx_unit)
+  u
+}
+
+fn times_bps(x: Rational, bps: Int) -> Rational {
+  expect Some(f) = rational.new(bps, 10_000)
+  rational.mul(x, f)
+}
+
+/// The value without ADA, silver (whole policy) and USDCx: must not change in a rebalance.
+fn strip_traded(value: Value, state: VaultState) -> Value {
+  assets.reduce(
+    assets.without_lovelace(value),
+    assets.zero,
+    fn(policy, name, q, acc) {
+      if policy == state.silver_policy || policy == state.usdcx_policy && name == state.usdcx_name {
+        acc
+      } else {
+        assets.add(acc, policy, name, q)
+      }
+    },
+  )
 }
 
 fn is_own_address(address: Address, hash: ByteArray) -> Bool {

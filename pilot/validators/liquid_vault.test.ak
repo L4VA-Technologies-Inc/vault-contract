@@ -6,7 +6,10 @@ use cardano/assets.{Value}
 use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction, Withdraw,
 }
-use liquid_vault.{Admin, Buy, Init, Redeem, Trade, VaultState, state_name}
+use liquid_vault.{
+  Admin, Buy, Init, Rebalance, RebalanceRules, Redeem, Trade, VaultState,
+  state_name,
+}
 use pilot/pyth_price.{PriceRules}
 use pilot/testkit
 use pyth.{Governance, Pyth}
@@ -77,6 +80,17 @@ fn state(supply: Int) -> VaultState {
     fee_bps: 100,
     fee_address: key_addr(#"fee0"),
     paused_until: 0,
+    rebalance: rb_rules(),
+    last_rebalance_ms: 0,
+  }
+}
+
+fn rb_rules() -> RebalanceRules {
+  RebalanceRules {
+    max_trade_bps: 2_500,
+    max_slippage_bps: 100,
+    min_gap_ms: 86_400_000,
+    min_reserve_bps: 1_000,
   }
 }
 
@@ -716,4 +730,371 @@ test buy_window_overlapping_pause_end_fails() fail {
   let deposit = 100_000_000
   let s = VaultState { ..state(supply), paused_until: ts }
   spend(Buy, buy_tx(deposit, expected_vt(deposit), deposit / 100, s))
+}
+
+// ---------------------------------------------------------------------------
+// Rebalance (v4)
+//
+// Treasury: 10 silver units + 400k USDCx; XAG stand-in = 69508.7003093 USD/oz.
+// NAV (mid) = 1,095,087 USD; 25% trade cap = 273,771.75 USD.
+
+const rb_silver = 10
+
+const rb_usdcx = 400_000_000_000
+
+const counterparty = #"c0c0"
+
+fn rb_state(last: Int, paused: Int) -> VaultState {
+  VaultState { ..state(supply), last_rebalance_ms: last, paused_until: paused }
+}
+
+/// Treasury goes from (rb_silver, usdcx_in) to (silver_out, usdcx_out).
+fn rb_tx_with(
+  s: VaultState,
+  usdcx_in: Int,
+  silver_out: Int,
+  usdcx_out: Int,
+  next: VaultState,
+  signers: List<ByteArray>,
+) -> Transaction {
+  let cp_in =
+    Input {
+      output_reference: OutputReference { transaction_id: #"c0", output_index: 0 },
+      output: Output {
+        address: key_addr(counterparty),
+        value: assets.from_lovelace(5_000_000)
+          |> assets.add(silver, "TotoSilver2", 5)
+          |> assets.add(usdcx, usdcx_name, 500_000_000_000),
+        datum: NoDatum,
+        reference_script: None,
+      },
+    }
+  trade_tx(
+    [treasury_in(s, treasury_value(rb_silver, usdcx_in)), cp_in],
+    [treasury_out(next, treasury_value(silver_out, usdcx_out))],
+    assets.zero,
+    signers,
+  )
+}
+
+fn rb_tx(silver_out: Int, usdcx_out: Int) -> Transaction {
+  let s = rb_state(0, 0)
+  rb_tx_with(
+    s,
+    rb_usdcx,
+    silver_out,
+    usdcx_out,
+    VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+    [admin_key],
+  )
+}
+
+// 2 units at 1% over mid: 140,407.574624786 USD -> 140_407_574_624 units max.
+const buy2_max = 140_407_574_624
+
+// 2 units at 1% under mid: 137,627.226612414 USD -> 137_627_226_613 units min.
+const sell2_min = 137_627_226_613
+
+test rebalance_buys_silver_within_slippage() {
+  spend(Rebalance, rb_tx(rb_silver + 2, rb_usdcx - buy2_max))
+}
+
+test rebalance_buying_silver_above_slippage_fails() fail {
+  spend(Rebalance, rb_tx(rb_silver + 2, rb_usdcx - buy2_max - 1))
+}
+
+test rebalance_sells_silver_within_slippage() {
+  spend(Rebalance, rb_tx(rb_silver - 2, rb_usdcx + sell2_min))
+}
+
+test rebalance_selling_silver_below_slippage_fails() fail {
+  spend(Rebalance, rb_tx(rb_silver - 2, rb_usdcx + sell2_min - 1))
+}
+
+test rebalance_buy_with_band_is_still_capped_at_mid() fail {
+  // A 0.1% confidence band gives no extra room: mid x 1.01 is the cap.
+  spend(Rebalance, banded_tx(rb_tx(rb_silver + 2, rb_usdcx - buy2_max - 1)))
+}
+
+test rebalance_sell_with_band_is_still_floored_at_mid() fail {
+  spend(Rebalance, banded_tx(rb_tx(rb_silver - 2, rb_usdcx + sell2_min - 1)))
+}
+
+test rebalance_with_band_at_mid_limit() {
+  spend(Rebalance, banded_tx(rb_tx(rb_silver + 2, rb_usdcx - buy2_max)))
+}
+
+test rebalance_without_admin_fails() fail {
+  let s = rb_state(0, 0)
+  spend(
+    Rebalance,
+    rb_tx_with(
+      s,
+      rb_usdcx,
+      rb_silver + 2,
+      rb_usdcx - buy2_max,
+      VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+      [counterparty],
+    ),
+  )
+}
+
+test rebalance_while_paused_fails() fail {
+  let s = rb_state(0, ts + day)
+  spend(
+    Rebalance,
+    rb_tx_with(
+      s,
+      rb_usdcx,
+      rb_silver + 2,
+      rb_usdcx - buy2_max,
+      VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+      [admin_key],
+    ),
+  )
+}
+
+test rebalance_within_gap_fails() fail {
+  let s = rb_state(ts - 3_600_000, 0)
+  spend(
+    Rebalance,
+    rb_tx_with(
+      s,
+      rb_usdcx,
+      rb_silver + 2,
+      rb_usdcx - buy2_max,
+      VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+      [admin_key],
+    ),
+  )
+}
+
+test rebalance_after_gap() {
+  let s = rb_state(ts - 2 * day, 0)
+  spend(
+    Rebalance,
+    rb_tx_with(
+      s,
+      rb_usdcx,
+      rb_silver + 2,
+      rb_usdcx - buy2_max,
+      VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+      [admin_key],
+    ),
+  )
+}
+
+test rebalance_not_recording_time_fails() fail {
+  let s = rb_state(0, 0)
+  spend(
+    Rebalance,
+    rb_tx_with(s, rb_usdcx, rb_silver + 2, rb_usdcx - buy2_max, s, [admin_key]),
+  )
+}
+
+test rebalance_changing_fee_fails() fail {
+  let s = rb_state(0, 0)
+  spend(
+    Rebalance,
+    rb_tx_with(
+      s,
+      rb_usdcx,
+      rb_silver + 2,
+      rb_usdcx - buy2_max,
+      VaultState { ..s, last_rebalance_ms: ts - 10_000, fee_bps: 500 },
+      [admin_key],
+    ),
+  )
+}
+
+test rebalance_three_units_within_size_cap() {
+  // 3 units = 208,526 USD <= 273,771 USD
+  spend(Rebalance, rb_tx(rb_silver - 3, rb_usdcx + 206_441_000_000))
+}
+
+test rebalance_above_size_cap_fails() fail {
+  // 4 units = 278,035 USD > 25% of NAV
+  spend(Rebalance, rb_tx(rb_silver - 4, rb_usdcx + 280_000_000_000))
+}
+
+test rebalance_breaking_usdcx_reserve_fails() fail {
+  // 150k USDCx: buying 2 units leaves ~9.6k USDCx, below 10% of NAV.
+  let s = rb_state(0, 0)
+  spend(
+    Rebalance,
+    rb_tx_with(
+      s,
+      150_000_000_000,
+      rb_silver + 2,
+      150_000_000_000 - buy2_max,
+      VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+      [admin_key],
+    ),
+  )
+}
+
+test rebalance_selling_restores_reserve() {
+  // Below the reserve already: selling silver is still allowed.
+  let s = rb_state(0, 0)
+  spend(
+    Rebalance,
+    rb_tx_with(
+      s,
+      10_000_000_000,
+      rb_silver - 2,
+      10_000_000_000 + sell2_min,
+      VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+      [admin_key],
+    ),
+  )
+}
+
+test rebalance_without_pyth_fails() fail {
+  spend(
+    Rebalance,
+    Transaction { ..rb_tx(rb_silver + 2, rb_usdcx - buy2_max), redeemers: [] },
+  )
+}
+
+test rebalance_minting_vt_fails() fail {
+  let tx = rb_tx(rb_silver + 2, rb_usdcx - buy2_max)
+  spend(Rebalance, Transaction { ..tx, mint: assets.from_asset(own, "TSLVRL", 1) })
+}
+
+test rebalance_silver_for_ada_fails() fail {
+  // Silver leaves, no USDCx comes in.
+  spend(Rebalance, rb_tx(rb_silver - 2, rb_usdcx))
+}
+
+test rebalance_nothing_moves_fails() fail {
+  spend(Rebalance, rb_tx(rb_silver, rb_usdcx))
+}
+
+test rebalance_selling_all_silver_fails() fail {
+  // 2 units + 1M USDCx: selling both is under the size cap but empties silver.
+  let s = rb_state(0, 0)
+  let tx =
+    trade_tx(
+      [treasury_in(s, treasury_value(2, 1_000_000_000_000))],
+      [
+        treasury_out(
+          VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+          treasury_value(0, 1_000_000_000_000 + 140_000_000_000),
+        ),
+      ],
+      assets.zero,
+      [admin_key],
+    )
+  spend(Rebalance, tx)
+}
+
+test rebalance_taking_other_asset_fails() fail {
+  // An extra token sits in the treasury; the trade takes it out.
+  let s = rb_state(0, 0)
+  let v_in = treasury_value(rb_silver, rb_usdcx) |> assets.add(#"f00d", "x", 1)
+  let tx =
+    trade_tx(
+      [treasury_in(s, v_in)],
+      [
+        treasury_out(
+          VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+          treasury_value(rb_silver + 2, rb_usdcx - buy2_max),
+        ),
+      ],
+      assets.zero,
+      [admin_key],
+    )
+  spend(Rebalance, tx)
+}
+
+test rebalance_with_foreign_silver_fails() fail {
+  // Counterparty sends tokens of another policy instead of silver.
+  let s = rb_state(0, 0)
+  let v_out =
+    treasury_value(rb_silver, rb_usdcx - buy2_max) |> assets.add(#"bad5", "Fake", 2)
+  let tx =
+    trade_tx(
+      [treasury_in(s, treasury_value(rb_silver, rb_usdcx))],
+      [treasury_out(VaultState { ..s, last_rebalance_ms: ts - 10_000 }, v_out)],
+      assets.zero,
+      [admin_key],
+    )
+  spend(Rebalance, tx)
+}
+
+test rebalance_with_second_script_input_fails() fail {
+  let tx = rb_tx(rb_silver + 2, rb_usdcx - buy2_max)
+  let stray =
+    Input {
+      output_reference: OutputReference { transaction_id: #"99", output_index: 1 },
+      output: Output {
+        address: script_addr(),
+        value: assets.from_lovelace(2_000_000),
+        datum: InlineDatum(state(supply)),
+        reference_script: None,
+      },
+    }
+  spend(Rebalance, Transaction { ..tx, inputs: [stray, ..tx.inputs] })
+}
+
+// Admin and the rebalance rules
+
+fn admin_rules_tx(next_rules: RebalanceRules, last: Int) -> Transaction {
+  let next = VaultState { ..state(supply), rebalance: next_rules, last_rebalance_ms: last }
+  admin_tx(next, treasury_value(2, usdcx_held), [admin_key])
+}
+
+test admin_can_tighten_rebalance_rules() {
+  spend(
+    Admin,
+    admin_rules_tx(
+      RebalanceRules {
+        max_trade_bps: 1_000,
+        max_slippage_bps: 50,
+        min_gap_ms: 2 * day,
+        min_reserve_bps: 2_000,
+      },
+      0,
+    ),
+  )
+}
+
+test admin_cannot_raise_trade_cap() fail {
+  spend(Admin, admin_rules_tx(RebalanceRules { ..rb_rules(), max_trade_bps: 3_000 }, 0))
+}
+
+test admin_cannot_raise_slippage() fail {
+  spend(Admin, admin_rules_tx(RebalanceRules { ..rb_rules(), max_slippage_bps: 200 }, 0))
+}
+
+test admin_cannot_shorten_gap() fail {
+  spend(Admin, admin_rules_tx(RebalanceRules { ..rb_rules(), min_gap_ms: 3_600_000 }, 0))
+}
+
+test admin_cannot_lower_reserve() fail {
+  spend(Admin, admin_rules_tx(RebalanceRules { ..rb_rules(), min_reserve_bps: 500 }, 0))
+}
+
+test admin_cannot_reset_rebalance_clock() fail {
+  // Moving the clock would let the admin skip the gap.
+  spend(Admin, admin_rules_tx(rb_rules(), 1))
+}
+
+test init_with_loose_rebalance_rules_fails() fail {
+  init_with(
+    VaultState {
+      ..state(28),
+      rebalance: RebalanceRules { ..rb_rules(), max_trade_bps: 6_000 },
+    },
+  )
+}
+
+test init_with_short_rebalance_gap_fails() fail {
+  init_with(
+    VaultState { ..state(28), rebalance: RebalanceRules { ..rb_rules(), min_gap_ms: 60_000 } },
+  )
+}
+
+test init_with_rebalance_clock_set_fails() fail {
+  init_with(VaultState { ..state(28), last_rebalance_ms: 5 })
 }

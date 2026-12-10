@@ -15,13 +15,15 @@
 ////         counterparty, priced against the Pyth mid price inside the tx. Size, slippage,
 ////         frequency and the USDCx redeem reserve are capped by the datum.
 
-use aiken/collection/dict
+use aiken/collection/dict.{Dict}
 use aiken/collection/list
 use aiken/crypto.{VerificationKeyHash}
 use aiken/math/rational.{Rational}
 use cardano/address.{Address, Script}
 use cardano/assets.{AssetName, PolicyId, Value}
-use cardano/transaction.{InlineDatum, Input, Output, OutputReference, Transaction}
+use cardano/transaction.{
+  InlineDatum, Input, Output, OutputReference, Transaction,
+}
 use pilot/pyth_price.{PriceRules}
 
 /// Asset name of the state NFT ("state").
@@ -109,8 +111,10 @@ validator liquid_vault(seed: OutputReference) {
     when action is {
       Init { initial_vt } -> {
         expect Some(_) = transaction.find_input(self.inputs, seed)
-        expect [output] =
-          list.filter(self.outputs, fn(o) { is_at(o, policy_id) })
+        expect [output] = list.filter(
+          self.outputs,
+          fn(o) { is_at(o, policy_id) },
+        )
         expect InlineDatum(raw) = output.datum
         expect state: VaultState = raw
         and {
@@ -224,59 +228,63 @@ validator liquid_vault(seed: OutputReference) {
           let r = state.rebalance
           let silver_in = silver_units(input.output.value, state.silver_policy)
           let silver_out = silver_units(out.value, state.silver_policy)
-          let usdcx_in =
-            assets.quantity_of(
-              input.output.value,
-              state.usdcx_policy,
-              state.usdcx_name,
-            )
-          let usdcx_out =
-            assets.quantity_of(out.value, state.usdcx_policy, state.usdcx_name)
+          let usdcx_in = assets.quantity_of(
+            input.output.value,
+            state.usdcx_policy,
+            state.usdcx_name,
+          )
+          let usdcx_out = assets.quantity_of(
+            out.value,
+            state.usdcx_policy,
+            state.usdcx_name,
+          )
           let d_silver = silver_out - silver_in
           let d_usdcx = usdcx_out - usdcx_in
 
           let xag = pyth_price.get_price(self, state.xag_feed, state.rules)
           let mid = xag.value
           let oz_of = fn(units) { oz(units, state) }
-          let nav_before =
-            rational.add(rational.mul(oz_of(silver_in), mid), usd(usdcx_in))
-          let traded_oz =
-            if d_silver < 0 {
-              oz_of(-d_silver)
-            } else {
-              oz_of(d_silver)
+          let nav_before = rational.add(
+            rational.mul(oz_of(silver_in), mid),
+            usd(usdcx_in),
+          )
+          let traded_oz = if d_silver < 0 {
+            oz_of(-d_silver)
+          } else {
+            oz_of(d_silver)
+          }
+          // Trade value at the Pyth mid price.
+          let traded_usd = rational.mul(traded_oz, mid)
+          let price_ok = if d_silver > 0 {
+            // Vault buys silver: pays at most mid + slippage, and keeps
+            // the redeem reserve. Mid, not the band edge: a wide band
+            // must never give the counterparty extra room.
+            let nav_after = rational.add(
+              rational.mul(oz_of(silver_out), mid),
+              usd(usdcx_out),
+            )
+            and {
+              d_usdcx < 0,
+              rational.compare(
+                usd(-d_usdcx),
+                times_bps(traded_usd, 10_000 + r.max_slippage_bps),
+              ) != Greater,
+              rational.compare(
+                usd(usdcx_out),
+                times_bps(nav_after, r.min_reserve_bps),
+              ) != Less,
             }
-          let price_ok =
-            if d_silver > 0 {
-              // Vault buys silver: pays at most mid + slippage, and keeps
-              // the redeem reserve. Mid, not the band edge: a wide band
-              // must never give the counterparty extra room.
-              let nav_after =
-                rational.add(rational.mul(oz_of(silver_out), mid), usd(usdcx_out))
-              and {
-                d_usdcx < 0,
-                rational.compare(
-                  usd(-d_usdcx),
-                  rational.mul(traded_oz, mid)
-                    |> times_bps(10_000 + r.max_slippage_bps),
-                ) != Greater,
-                rational.compare(
-                  usd(usdcx_out),
-                  times_bps(nav_after, r.min_reserve_bps),
-                ) != Less,
-              }
-            } else {
-              // Vault sells silver: receives at least mid - slippage.
-              and {
-                d_silver < 0,
-                d_usdcx > 0,
-                rational.compare(
-                  usd(d_usdcx),
-                  rational.mul(traded_oz, mid)
-                    |> times_bps(10_000 - r.max_slippage_bps),
-                ) != Less,
-              }
+          } else {
+            // Vault sells silver: receives at least mid - slippage.
+            and {
+              d_silver < 0,
+              d_usdcx > 0,
+              rational.compare(
+                usd(d_usdcx),
+                times_bps(traded_usd, 10_000 - r.max_slippage_bps),
+              ) != Less,
             }
+          }
           and {
             list.has(self.extra_signatories, state.admin),
             // No rebalancing while the vault is paused.
@@ -294,10 +302,7 @@ validator liquid_vault(seed: OutputReference) {
             ),
             silver_out >= 1,
             // Size cap at mid price, against NAV before the trade.
-            rational.compare(
-              rational.mul(traded_oz, mid),
-              times_bps(nav_before, r.max_trade_bps),
-            ) != Greater,
+            rational.compare(traded_usd, times_bps(nav_before, r.max_trade_bps)) != Greater,
             price_ok,
           }
         }
@@ -305,21 +310,26 @@ validator liquid_vault(seed: OutputReference) {
           // The whole validity window must be after the pause.
           let (lower, _) = pyth_price.validity_bounds(self.validity_range)
           expect lower >= state.paused_until
-          let usdcx_in =
-            assets.quantity_of(
-              input.output.value,
-              state.usdcx_policy,
-              state.usdcx_name,
-            )
-          let usdcx_out =
-            assets.quantity_of(out.value, state.usdcx_policy, state.usdcx_name)
+          let usdcx_in = assets.quantity_of(
+            input.output.value,
+            state.usdcx_policy,
+            state.usdcx_name,
+          )
+          let usdcx_out = assets.quantity_of(
+            out.value,
+            state.usdcx_policy,
+            state.usdcx_name,
+          )
           let minted = assets.quantity_of(self.mint, own_hash, state.vt_name)
 
           // Only VT moves under our policy; only USDCx (and extra ADA) moves in the treasury.
           expect
             dict.keys(assets.tokens(self.mint, own_hash)) == [state.vt_name]
           expect
-            strip_usdcx(out.value, state) == strip_usdcx(input.output.value, state)
+            strip_usdcx(out.value, state) == strip_usdcx(
+              input.output.value,
+              state,
+            )
           expect
             assets.lovelace_of(out.value) >= assets.lovelace_of(
               input.output.value,
@@ -327,29 +337,38 @@ validator liquid_vault(seed: OutputReference) {
 
           let xag = pyth_price.get_price(self, state.xag_feed, state.rules)
           expect Some(oz_per_unit) = rational.new(state.oz_num, state.oz_den)
-          let silver_oz =
-            rational.mul(
-              rational.from_int(silver_units(input.output.value, state.silver_policy)),
-              oz_per_unit,
-            )
+          let silver_oz = rational.mul(
+            rational.from_int(
+              silver_units(input.output.value, state.silver_policy),
+            ),
+            oz_per_unit,
+          )
           expect Some(usdcx_usd) = rational.new(usdcx_in, usdcx_unit)
           // Confidence band: buys are priced at the top of Pyth's interval,
           // redeems at the bottom, so price uncertainty never favours the user.
-          let nav_at =
-            fn(px) { rational.add(rational.mul(silver_oz, px), usdcx_usd) }
+          let nav_at = fn(px) {
+            rational.add(rational.mul(silver_oz, px), usdcx_usd)
+          }
 
           when action is {
             Buy -> {
               let deposit = usdcx_out - usdcx_in
               expect Some(deposit_usd) = rational.new(deposit, usdcx_unit)
               let nav = nav_at(pyth_price.price_high(xag))
-              let vt_out = pyth_price.vt_for_deposit(deposit_usd, nav, state.vt_supply)
+              let vt_out = pyth_price.vt_for_deposit(
+                deposit_usd,
+                nav,
+                state.vt_supply,
+              )
               let fee = deposit * state.fee_bps / 10_000
               and {
                 deposit > 0,
                 vt_out > 0,
                 minted == vt_out,
-                next == VaultState { ..state, vt_supply: state.vt_supply + vt_out },
+                next == VaultState {
+                  ..state,
+                  vt_supply: state.vt_supply + vt_out,
+                },
                 fee_paid(self.outputs, state, fee),
               }
             }
@@ -357,9 +376,12 @@ validator liquid_vault(seed: OutputReference) {
               let burned = -minted
               expect burned > 0
               let nav = nav_at(pyth_price.price_low(xag))
-              let gross =
-                pyth_price.value_for_redeem(burned, nav, state.vt_supply)
-                  |> pyth_price.usd_to_stable_units(6)
+              let gross = pyth_price.value_for_redeem(
+                burned,
+                nav,
+                state.vt_supply,
+              )
+                |> pyth_price.usd_to_stable_units(6)
               let fee = gross * state.fee_bps / 10_000
               and {
                 gross > 0,
@@ -367,7 +389,10 @@ validator liquid_vault(seed: OutputReference) {
                 // Treasury releases exactly the gross amount; the user gets
                 // gross - fee, the fee address gets fee.
                 usdcx_in - usdcx_out == gross,
-                next == VaultState { ..state, vt_supply: state.vt_supply - burned },
+                next == VaultState {
+                  ..state,
+                  vt_supply: state.vt_supply - burned,
+                },
                 fee_paid(self.outputs, state, fee),
               }
             }
@@ -456,18 +481,13 @@ fn times_bps(x: Rational, bps: Int) -> Rational {
 }
 
 /// The value without ADA, silver (whole policy) and USDCx: must not change in a rebalance.
-fn strip_traded(value: Value, state: VaultState) -> Value {
-  assets.reduce(
-    assets.without_lovelace(value),
-    assets.zero,
-    fn(policy, name, q, acc) {
-      if policy == state.silver_policy || policy == state.usdcx_policy && name == state.usdcx_name {
-        acc
-      } else {
-        assets.add(acc, policy, name, q)
-      }
-    },
-  )
+fn strip_traded(
+  value: Value,
+  state: VaultState,
+) -> Dict<PolicyId, Dict<AssetName, Int>> {
+  strip_usdcx(value, state)
+    |> assets.to_dict
+    |> dict.delete(state.silver_policy)
 }
 
 fn is_own_address(address: Address, hash: ByteArray) -> Bool {
@@ -496,24 +516,32 @@ fn fee_paid(outputs: List<Output>, state: VaultState, fee: Int) -> Bool {
   if fee <= 0 {
     True
   } else {
-    let paid =
-      list.foldl(
-        outputs,
-        0,
-        fn(o, acc) {
-          if o.address == state.fee_address {
-            acc + assets.quantity_of(o.value, state.usdcx_policy, state.usdcx_name)
-          } else {
-            acc
-          }
-        },
-      )
+    let paid = list.foldl(
+      outputs,
+      0,
+      fn(o, acc) {
+        if o.address == state.fee_address {
+          acc + assets.quantity_of(
+            o.value,
+            state.usdcx_policy,
+            state.usdcx_name,
+          )
+        } else {
+          acc
+        }
+      },
+    )
     paid >= fee
   }
 }
 
 /// Pairs of the two Init tokens in the order dict.to_pairs returns them.
-fn sorted_pairs(a: AssetName, qa: Int, b: AssetName, qb: Int) -> Pairs<AssetName, Int> {
+fn sorted_pairs(
+  a: AssetName,
+  qa: Int,
+  b: AssetName,
+  qb: Int,
+) -> Pairs<AssetName, Int> {
   dict.empty
     |> dict.insert(a, qa)
     |> dict.insert(b, qb)

@@ -21,7 +21,8 @@ const own = #"0000000000000000000000000000000000000000000000000000000a"
 
 const pyth_id = #"c935c937d0deda8975142c7b77aeef8f8cd48791e89a8ca7a0edc154"
 
-const pyth_withdraw = #"00000000000000000000000000000000000000000000000000000001"
+const pyth_withdraw =
+  #"00000000000000000000000000000000000000000000000000000001"
 
 const silver = #"8d9cd65c4555e4224ed276af47be7785ae8056b4436aac4ef69ef669"
 
@@ -132,18 +133,17 @@ fn usdcx_out(addr: Address, q: Int) -> Output {
 }
 
 fn pyth_state_input() -> Input {
-  let st =
-    Pyth {
-      governance: Governance {
-        wormhole: #"",
-        emitter_chain: 0,
-        emitter_address: #"",
-        seen_sequence: 0,
-      },
-      trusted_signers: [],
-      deprecated_withdraw_scripts: [],
-      withdraw_script: pyth_withdraw,
-    }
+  let st = Pyth {
+    governance: Governance {
+      wormhole: #"",
+      emitter_chain: 0,
+      emitter_address: #"",
+      seen_sequence: 0,
+    },
+    trusted_signers: [],
+    deprecated_withdraw_scripts: [],
+    withdraw_script: pyth_withdraw,
+  }
   Input {
     output_reference: OutputReference { transaction_id: #"aa", output_index: 0 },
     output: Output {
@@ -174,10 +174,10 @@ fn trade_tx(
   let redeemer: Data = [signed_update()]
   Transaction {
     ..transaction.placeholder,
-    inputs: inputs,
+    inputs,
     reference_inputs: [pyth_state_input()],
-    outputs: outputs,
-    mint: mint,
+    outputs,
+    mint,
     redeemers: [Pair(Withdraw(Script(pyth_withdraw)), redeemer)],
     validity_range: window(ts - 10_000, ts + 10_000),
     extra_signatories: signers,
@@ -206,7 +206,10 @@ fn buy_tx(deposit: Int, minted: Int, fee: Int, s_in: VaultState) -> Transaction 
   trade_tx(
     [treasury_in(s_in, v_in)],
     [
-      treasury_out(VaultState { ..s_in, vt_supply: s_in.vt_supply + minted }, v_out),
+      treasury_out(
+        VaultState { ..s_in, vt_supply: s_in.vt_supply + minted },
+        v_out,
+      ),
       usdcx_out(s_in.fee_address, fee),
     ],
     assets.from_asset(own, s_in.vt_name, minted),
@@ -238,7 +241,10 @@ test buy_mint_policy_accepts_trade() {
 
 test buy_minting_one_extra_vt_fails() fail {
   let deposit = 100_000_000
-  spend(Buy, buy_tx(deposit, expected_vt(deposit) + 1, deposit / 100, state(supply)))
+  spend(
+    Buy,
+    buy_tx(deposit, expected_vt(deposit) + 1, deposit / 100, state(supply)),
+  )
 }
 
 test buy_without_fee_fails() fail {
@@ -254,21 +260,19 @@ test buy_when_paused_fails() fail {
 
 test buy_with_stale_price_fails() fail {
   let deposit = 100_000_000
-  let tx =
-    Transaction {
-      ..buy_tx(deposit, expected_vt(deposit), deposit / 100, state(supply)),
-      validity_range: window(ts + 200_000, ts + 210_000),
-    }
+  let tx = Transaction {
+    ..buy_tx(deposit, expected_vt(deposit), deposit / 100, state(supply)),
+    validity_range: window(ts + 200_000, ts + 210_000),
+  }
   spend(Buy, tx)
 }
 
 test buy_without_pyth_fails() fail {
   let deposit = 100_000_000
-  let tx =
-    Transaction {
-      ..buy_tx(deposit, expected_vt(deposit), deposit / 100, state(supply)),
-      redeemers: [],
-    }
+  let tx = Transaction {
+    ..buy_tx(deposit, expected_vt(deposit), deposit / 100, state(supply)),
+    redeemers: [],
+  }
   spend(Buy, tx)
 }
 
@@ -276,19 +280,18 @@ test buy_taking_silver_out_fails() fail {
   let deposit = 100_000_000
   let vt = expected_vt(deposit)
   let s = state(supply)
-  let tx =
-    trade_tx(
-      [treasury_in(s, treasury_value(2, usdcx_held))],
-      [
-        treasury_out(
-          VaultState { ..s, vt_supply: supply + vt },
-          treasury_value(1, usdcx_held + deposit),
-        ),
-        usdcx_out(s.fee_address, deposit / 100),
-      ],
-      assets.from_asset(own, s.vt_name, vt),
-      [],
-    )
+  let tx = trade_tx(
+    [treasury_in(s, treasury_value(2, usdcx_held))],
+    [
+      treasury_out(
+        VaultState { ..s, vt_supply: supply + vt },
+        treasury_value(1, usdcx_held + deposit),
+      ),
+      usdcx_out(s.fee_address, deposit / 100),
+    ],
+    assets.from_asset(own, s.vt_name, vt),
+    [],
+  )
   spend(Buy, tx)
 }
 
@@ -296,35 +299,33 @@ test buy_changing_fee_in_datum_fails() fail {
   let deposit = 100_000_000
   let vt = expected_vt(deposit)
   let s = state(supply)
-  let tx =
-    trade_tx(
-      [treasury_in(s, treasury_value(2, usdcx_held))],
-      [
-        treasury_out(
-          VaultState { ..s, vt_supply: supply + vt, fee_bps: 0 },
-          treasury_value(2, usdcx_held + deposit),
-        ),
-        usdcx_out(s.fee_address, deposit / 100),
-      ],
-      assets.from_asset(own, s.vt_name, vt),
-      [],
-    )
+  let tx = trade_tx(
+    [treasury_in(s, treasury_value(2, usdcx_held))],
+    [
+      treasury_out(
+        VaultState { ..s, vt_supply: supply + vt, fee_bps: 0 },
+        treasury_value(2, usdcx_held + deposit),
+      ),
+      usdcx_out(s.fee_address, deposit / 100),
+    ],
+    assets.from_asset(own, s.vt_name, vt),
+    [],
+  )
   spend(Buy, tx)
 }
 
 test buy_with_second_script_input_fails() fail {
   let deposit = 100_000_000
   let tx = buy_tx(deposit, expected_vt(deposit), deposit / 100, state(supply))
-  let stray =
-    Input {
-      output_reference: OutputReference { transaction_id: #"99", output_index: 1 },
-      output: Output {
-        address: script_addr(),
-        value: assets.from_lovelace(2_000_000),
-        datum: InlineDatum(state(supply)),
-        reference_script: None,
-      },
-    }
+  let stray = Input {
+    output_reference: OutputReference { transaction_id: #"99", output_index: 1 },
+    output: Output {
+      address: script_addr(),
+      value: assets.from_lovelace(2_000_000),
+      datum: InlineDatum(state(supply)),
+      reference_script: None,
+    },
+  }
   spend(Buy, Transaction { ..tx, inputs: [stray, ..tx.inputs] })
 }
 
@@ -376,7 +377,11 @@ test redeem_beyond_treasury_usdcx_fails() fail {
 // ---------------------------------------------------------------------------
 // Admin
 
-fn admin_tx(next: VaultState, v_out: Value, signers: List<ByteArray>) -> Transaction {
+fn admin_tx(
+  next: VaultState,
+  v_out: Value,
+  signers: List<ByteArray>,
+) -> Transaction {
   let s = state(supply)
   Transaction {
     ..transaction.placeholder,
@@ -388,8 +393,11 @@ fn admin_tx(next: VaultState, v_out: Value, signers: List<ByteArray>) -> Transac
 }
 
 test admin_can_pause_and_change_fee() {
-  let next =
-    VaultState { ..state(supply), paused_until: ts + 3 * 86_400_000, fee_bps: 50 }
+  let next = VaultState {
+    ..state(supply),
+    paused_until: ts + 3 * 86_400_000,
+    fee_bps: 50,
+  }
   spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
 }
 
@@ -404,20 +412,18 @@ test admin_cannot_take_usdcx() fail {
 }
 
 test admin_cannot_swap_pyth_policy() fail {
-  let next =
-    VaultState {
-      ..state(supply),
-      rules: PriceRules { ..rules(), pyth_id: #"bad0" },
-    }
+  let next = VaultState {
+    ..state(supply),
+    rules: PriceRules { ..rules(), pyth_id: #"bad0" },
+  }
   spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
 }
 
 test admin_cannot_loosen_price_age_beyond_cap() fail {
-  let next =
-    VaultState {
-      ..state(supply),
-      rules: PriceRules { ..rules(), max_age_ms: 3_600_000 },
-    }
+  let next = VaultState {
+    ..state(supply),
+    rules: PriceRules { ..rules(), max_age_ms: 3_600_000 },
+  }
   spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
 }
 
@@ -430,11 +436,10 @@ test admin_cannot_raise_fee_above_cap() fail {
 // Mint policy
 
 test trade_mint_without_treasury_fails() fail {
-  let tx =
-    Transaction {
-      ..transaction.placeholder,
-      mint: assets.from_asset(own, "TSLVRL", 10),
-    }
+  let tx = Transaction {
+    ..transaction.placeholder,
+    mint: assets.from_asset(own, "TSLVRL", 10),
+  }
   liquid_vault.liquid_vault.mint(seed, Trade, own, tx)
 }
 
@@ -450,16 +455,15 @@ test trade_cannot_mint_state_nft() fail {
 }
 
 fn init_tx(with_seed: Bool, initial: Int, s: VaultState) -> Transaction {
-  let seed_input =
-    Input {
-      output_reference: seed,
-      output: Output {
-        address: key_addr(admin_key),
-        value: assets.from_lovelace(10_000_000),
-        datum: NoDatum,
-        reference_script: None,
-      },
-    }
+  let seed_input = Input {
+    output_reference: seed,
+    output: Output {
+      address: key_addr(admin_key),
+      value: assets.from_lovelace(10_000_000),
+      datum: NoDatum,
+      reference_script: None,
+    },
+  }
   Transaction {
     ..transaction.placeholder,
     inputs: if with_seed {
@@ -510,11 +514,10 @@ test init_supply_mismatch_fails() fail {
 }
 
 test init_with_loose_price_rules_fails() fail {
-  let s =
-    VaultState {
-      ..state(28_000_000),
-      rules: PriceRules { ..rules(), max_validity_ms: 86_400_000 },
-    }
+  let s = VaultState {
+    ..state(28_000_000),
+    rules: PriceRules { ..rules(), max_validity_ms: 86_400_000 },
+  }
   liquid_vault.liquid_vault.mint(
     seed,
     Init { initial_vt: 28_000_000 },
@@ -524,10 +527,9 @@ test init_with_loose_price_rules_fails() fail {
 }
 
 test silver_units_counts_all_names() {
-  let v =
-    assets.from_asset(silver, "a", 2)
-      |> assets.add(silver, "b", 3)
-      |> assets.add(usdcx, usdcx_name, 9)
+  let v = assets.from_asset(silver, "a", 2)
+    |> assets.add(silver, "b", 3)
+    |> assets.add(usdcx, usdcx_name, 9)
   liquid_vault.silver_units(v, silver) == 5 && dict.size(
     assets.tokens(v, silver),
   ) == 2
@@ -571,28 +573,25 @@ test admin_fee_to_own_script_fails() fail {
 }
 
 test admin_cannot_switch_off_closed_market_guard() fail {
-  let next =
-    VaultState {
-      ..state(supply),
-      rules: PriceRules { ..rules(), reject_closed_market: False },
-    }
+  let next = VaultState {
+    ..state(supply),
+    rules: PriceRules { ..rules(), reject_closed_market: False },
+  }
   spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
 }
 
 test admin_can_switch_on_closed_market_guard() {
-  let loose =
-    VaultState {
-      ..state(supply),
-      rules: PriceRules { ..rules(), reject_closed_market: False },
-    }
-  let tx =
-    Transaction {
-      ..transaction.placeholder,
-      inputs: [treasury_in(loose, treasury_value(2, usdcx_held))],
-      outputs: [treasury_out(state(supply), treasury_value(2, usdcx_held))],
-      extra_signatories: [admin_key],
-      validity_range: window(ts - 10_000, ts + 10_000),
-    }
+  let loose = VaultState {
+    ..state(supply),
+    rules: PriceRules { ..rules(), reject_closed_market: False },
+  }
+  let tx = Transaction {
+    ..transaction.placeholder,
+    inputs: [treasury_in(loose, treasury_value(2, usdcx_held))],
+    outputs: [treasury_out(state(supply), treasury_value(2, usdcx_held))],
+    extra_signatories: [admin_key],
+    validity_range: window(ts - 10_000, ts + 10_000),
+  }
   spend(Admin, tx)
 }
 
@@ -622,8 +621,13 @@ const band_conf = 6_950_870_030
 
 // 0.1% confidence: buys priced at price + conf.
 fn banded_tx(tx: Transaction) -> Transaction {
-  let redeemer: Data = [testkit.message(ts, [testkit.feed(1, btc_raw, -8, band_conf, ts)])]
-  Transaction { ..tx, redeemers: [Pair(Withdraw(Script(pyth_withdraw)), redeemer)] }
+  let redeemer: Data = [
+    testkit.message(ts, [testkit.feed(1, btc_raw, -8, band_conf, ts)]),
+  ]
+  Transaction {
+    ..tx,
+    redeemers: [Pair(Withdraw(Script(pyth_withdraw)), redeemer)],
+  }
 }
 
 fn nav_at_raw(raw: Int) {
@@ -648,14 +652,22 @@ test buy_is_priced_at_top_of_band() {
 
 test buy_at_mid_price_with_band_fails() fail {
   let deposit = 100_000_000
-  spend(Buy, banded_tx(buy_tx(deposit, vt_at_raw(deposit, btc_raw), deposit / 100, state(supply))))
+  spend(
+    Buy,
+    banded_tx(
+      buy_tx(deposit, vt_at_raw(deposit, btc_raw), deposit / 100, state(supply)),
+    ),
+  )
 }
 
 test redeem_is_priced_at_bottom_of_band() {
   let burn = 1_000_000
-  let gross =
-    pyth_price.value_for_redeem(burn, nav_at_raw(btc_raw - band_conf), supply)
-      |> pyth_price.usd_to_stable_units(6)
+  let gross = pyth_price.value_for_redeem(
+    burn,
+    nav_at_raw(btc_raw - band_conf),
+    supply,
+  )
+    |> pyth_price.usd_to_stable_units(6)
   spend(Redeem, banded_tx(redeem_tx(burn, gross, gross / 100)))
 }
 
@@ -671,7 +683,10 @@ fn admin_pause_tx(current: Int, next: Int, at: Int) -> Transaction {
     ..transaction.placeholder,
     inputs: [treasury_in(s, treasury_value(2, usdcx_held))],
     outputs: [
-      treasury_out(VaultState { ..s, paused_until: next }, treasury_value(2, usdcx_held)),
+      treasury_out(
+        VaultState { ..s, paused_until: next },
+        treasury_value(2, usdcx_held),
+      ),
     ],
     extra_signatories: [admin_key],
     validity_range: window(at - 10_000, at + 10_000),
@@ -757,18 +772,17 @@ fn rb_tx_with(
   next: VaultState,
   signers: List<ByteArray>,
 ) -> Transaction {
-  let cp_in =
-    Input {
-      output_reference: OutputReference { transaction_id: #"c0", output_index: 0 },
-      output: Output {
-        address: key_addr(counterparty),
-        value: assets.from_lovelace(5_000_000)
-          |> assets.add(silver, "TotoSilver2", 5)
-          |> assets.add(usdcx, usdcx_name, 500_000_000_000),
-        datum: NoDatum,
-        reference_script: None,
-      },
-    }
+  let cp_in = Input {
+    output_reference: OutputReference { transaction_id: #"c0", output_index: 0 },
+    output: Output {
+      address: key_addr(counterparty),
+      value: assets.from_lovelace(5_000_000)
+        |> assets.add(silver, "TotoSilver2", 5)
+        |> assets.add(usdcx, usdcx_name, 500_000_000_000),
+      datum: NoDatum,
+      reference_script: None,
+    },
+  }
   trade_tx(
     [treasury_in(s, treasury_value(rb_silver, usdcx_in)), cp_in],
     [treasury_out(next, treasury_value(silver_out, usdcx_out))],
@@ -958,7 +972,10 @@ test rebalance_without_pyth_fails() fail {
 
 test rebalance_minting_vt_fails() fail {
   let tx = rb_tx(rb_silver + 2, rb_usdcx - buy2_max)
-  spend(Rebalance, Transaction { ..tx, mint: assets.from_asset(own, "TSLVRL", 1) })
+  spend(
+    Rebalance,
+    Transaction { ..tx, mint: assets.from_asset(own, "TSLVRL", 1) },
+  )
 }
 
 test rebalance_silver_for_ada_fails() fail {
@@ -973,18 +990,17 @@ test rebalance_nothing_moves_fails() fail {
 test rebalance_selling_all_silver_fails() fail {
   // 2 units + 1M USDCx: selling both is under the size cap but empties silver.
   let s = rb_state(0, 0)
-  let tx =
-    trade_tx(
-      [treasury_in(s, treasury_value(2, 1_000_000_000_000))],
-      [
-        treasury_out(
-          VaultState { ..s, last_rebalance_ms: ts - 10_000 },
-          treasury_value(0, 1_000_000_000_000 + 140_000_000_000),
-        ),
-      ],
-      assets.zero,
-      [admin_key],
-    )
+  let tx = trade_tx(
+    [treasury_in(s, treasury_value(2, 1_000_000_000_000))],
+    [
+      treasury_out(
+        VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+        treasury_value(0, 1_000_000_000_000 + 140_000_000_000),
+      ),
+    ],
+    assets.zero,
+    [admin_key],
+  )
   spend(Rebalance, tx)
 }
 
@@ -992,55 +1008,56 @@ test rebalance_taking_other_asset_fails() fail {
   // An extra token sits in the treasury; the trade takes it out.
   let s = rb_state(0, 0)
   let v_in = treasury_value(rb_silver, rb_usdcx) |> assets.add(#"f00d", "x", 1)
-  let tx =
-    trade_tx(
-      [treasury_in(s, v_in)],
-      [
-        treasury_out(
-          VaultState { ..s, last_rebalance_ms: ts - 10_000 },
-          treasury_value(rb_silver + 2, rb_usdcx - buy2_max),
-        ),
-      ],
-      assets.zero,
-      [admin_key],
-    )
+  let tx = trade_tx(
+    [treasury_in(s, v_in)],
+    [
+      treasury_out(
+        VaultState { ..s, last_rebalance_ms: ts - 10_000 },
+        treasury_value(rb_silver + 2, rb_usdcx - buy2_max),
+      ),
+    ],
+    assets.zero,
+    [admin_key],
+  )
   spend(Rebalance, tx)
 }
 
 test rebalance_with_foreign_silver_fails() fail {
   // Counterparty sends tokens of another policy instead of silver.
   let s = rb_state(0, 0)
-  let v_out =
-    treasury_value(rb_silver, rb_usdcx - buy2_max) |> assets.add(#"bad5", "Fake", 2)
-  let tx =
-    trade_tx(
-      [treasury_in(s, treasury_value(rb_silver, rb_usdcx))],
-      [treasury_out(VaultState { ..s, last_rebalance_ms: ts - 10_000 }, v_out)],
-      assets.zero,
-      [admin_key],
-    )
+  let v_out = treasury_value(rb_silver, rb_usdcx - buy2_max)
+    |> assets.add(#"bad5", "Fake", 2)
+  let tx = trade_tx(
+    [treasury_in(s, treasury_value(rb_silver, rb_usdcx))],
+    [treasury_out(VaultState { ..s, last_rebalance_ms: ts - 10_000 }, v_out)],
+    assets.zero,
+    [admin_key],
+  )
   spend(Rebalance, tx)
 }
 
 test rebalance_with_second_script_input_fails() fail {
   let tx = rb_tx(rb_silver + 2, rb_usdcx - buy2_max)
-  let stray =
-    Input {
-      output_reference: OutputReference { transaction_id: #"99", output_index: 1 },
-      output: Output {
-        address: script_addr(),
-        value: assets.from_lovelace(2_000_000),
-        datum: InlineDatum(state(supply)),
-        reference_script: None,
-      },
-    }
+  let stray = Input {
+    output_reference: OutputReference { transaction_id: #"99", output_index: 1 },
+    output: Output {
+      address: script_addr(),
+      value: assets.from_lovelace(2_000_000),
+      datum: InlineDatum(state(supply)),
+      reference_script: None,
+    },
+  }
   spend(Rebalance, Transaction { ..tx, inputs: [stray, ..tx.inputs] })
 }
 
 // Admin and the rebalance rules
 
 fn admin_rules_tx(next_rules: RebalanceRules, last: Int) -> Transaction {
-  let next = VaultState { ..state(supply), rebalance: next_rules, last_rebalance_ms: last }
+  let next = VaultState {
+    ..state(supply),
+    rebalance: next_rules,
+    last_rebalance_ms: last,
+  }
   admin_tx(next, treasury_value(2, usdcx_held), [admin_key])
 }
 
@@ -1060,19 +1077,31 @@ test admin_can_tighten_rebalance_rules() {
 }
 
 test admin_cannot_raise_trade_cap() fail {
-  spend(Admin, admin_rules_tx(RebalanceRules { ..rb_rules(), max_trade_bps: 3_000 }, 0))
+  spend(
+    Admin,
+    admin_rules_tx(RebalanceRules { ..rb_rules(), max_trade_bps: 3_000 }, 0),
+  )
 }
 
 test admin_cannot_raise_slippage() fail {
-  spend(Admin, admin_rules_tx(RebalanceRules { ..rb_rules(), max_slippage_bps: 200 }, 0))
+  spend(
+    Admin,
+    admin_rules_tx(RebalanceRules { ..rb_rules(), max_slippage_bps: 200 }, 0),
+  )
 }
 
 test admin_cannot_shorten_gap() fail {
-  spend(Admin, admin_rules_tx(RebalanceRules { ..rb_rules(), min_gap_ms: 3_600_000 }, 0))
+  spend(
+    Admin,
+    admin_rules_tx(RebalanceRules { ..rb_rules(), min_gap_ms: 3_600_000 }, 0),
+  )
 }
 
 test admin_cannot_lower_reserve() fail {
-  spend(Admin, admin_rules_tx(RebalanceRules { ..rb_rules(), min_reserve_bps: 500 }, 0))
+  spend(
+    Admin,
+    admin_rules_tx(RebalanceRules { ..rb_rules(), min_reserve_bps: 500 }, 0),
+  )
 }
 
 test admin_cannot_reset_rebalance_clock() fail {
@@ -1091,7 +1120,10 @@ test init_with_loose_rebalance_rules_fails() fail {
 
 test init_with_short_rebalance_gap_fails() fail {
   init_with(
-    VaultState { ..state(28), rebalance: RebalanceRules { ..rb_rules(), min_gap_ms: 60_000 } },
+    VaultState {
+      ..state(28),
+      rebalance: RebalanceRules { ..rb_rules(), min_gap_ms: 60_000 },
+    },
   )
 }
 

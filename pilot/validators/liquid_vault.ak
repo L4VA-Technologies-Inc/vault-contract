@@ -1,24 +1,28 @@
-//// Liquid silver vault for the Catalyst pilot.
+//// Liquid single-RWA vault for the Catalyst pilot (template: one RWA + USDCx,
+//// priced by one Pyth Pro feed). Each instance is parameterised by its seed,
+//// so every vault from the factory has its own script hash and VT policy.
 ////
 //// One validator, two purposes, same hash:
 ////   * mint  - policy of the vault token (VT) and of the one-shot state NFT
 ////   * spend - the treasury UTxO at this script's address
 ////
-//// The treasury holds the state NFT, the silver NFTs, USDCx and min-ADA.
-//// NAV (USD) = silver units held x ounces per unit x XAG/USD (Pyth Pro, verified
-////             in the same tx) + USDCx held.
+//// The treasury holds the state NFT, the RWA (exact policy + listed asset
+//// names), USDCx and min-ADA.
+//// NAV (USD) = RWA units held x feed units per RWA unit x feed price (Pyth Pro,
+////             verified in the same tx) + USDCx held.
 //// Buy:    user adds USDCx, receives floor(deposit x supply / NAV) VT, pays fee.
 //// Redeem: user burns VT, receives floor(vt x NAV / supply) USDCx minus fee,
 ////         limited to the USDCx the treasury holds.
 //// Admin:  pause, fee, price rules, admin key. Admin can never move assets.
-//// Rebalance (v4): governance-approved swap of silver <-> USDCx with a
+//// Rebalance (v4): governance-approved swap of RWA <-> USDCx with a
 ////         counterparty, priced against the Pyth mid price inside the tx. Size, slippage,
 ////         frequency and the USDCx redeem reserve are capped by the datum.
 
-use aiken/collection/dict.{Dict}
+use aiken/collection/dict
 use aiken/collection/list
 use aiken/crypto.{VerificationKeyHash}
 use aiken/math/rational.{Rational}
+use aiken/primitive/bytearray
 use cardano/address.{Address, Script}
 use cardano/assets.{AssetName, PolicyId, Value}
 use cardano/transaction.{
@@ -29,11 +33,16 @@ use pilot/pyth_price.{PriceRules}
 /// Asset name of the state NFT ("state").
 pub const state_name: AssetName = "state"
 
-/// Bounds for the protocol fee: 0.1% .. 5%. The floor keeps short-window
-/// price picking (see max_price_age_ms) unprofitable.
+/// Bounds for the protocol fee: 0.3% .. 5%. The floor keeps short-window
+/// price picking (see max_price_age_ms) unprofitable: within the freshness
+/// window a user may choose among signed prices, and the fee plus the
+/// confidence band must exceed what that choice can earn (M-2).
 pub const max_fee_bps = 500
 
-pub const min_fee_bps = 10
+pub const min_fee_bps = 30
+
+/// Most asset names one vault may hold under its RWA policy (M-4).
+pub const max_rwa_names = 8
 
 /// A pause lasts at most 7 days, and a new pause can only start 24 hours
 /// after the previous one ended: the admin (or governance) cannot freeze
@@ -74,13 +83,16 @@ pub type VaultState {
   admin: VerificationKeyHash,
   vt_name: AssetName,
   vt_supply: Int,
-  silver_policy: PolicyId,
-  /// Ounces per silver NFT unit, as a fraction (e.g. 1/1).
-  oz_num: Int,
-  oz_den: Int,
+  rwa_policy: PolicyId,
+  /// Exact asset names of rwa_policy that are the vault's asset (sorted,
+  /// unique, at most max_rwa_names). Fungible RWA: one name; NFT bars: a few.
+  rwa_names: List<AssetName>,
+  /// Feed quote units (e.g. troy ounces for XAU/USD) per RWA unit per silver NFT unit, as a fraction (e.g. 1/1).
+  unit_num: Int,
+  unit_den: Int,
   usdcx_policy: PolicyId,
   usdcx_name: AssetName,
-  xag_feed: Int,
+  price_feed: Int,
   rules: PriceRules,
   fee_bps: Int,
   fee_address: Address,
@@ -122,14 +134,15 @@ validator liquid_vault(seed: OutputReference) {
           state.vt_supply == initial_vt,
           state.paused_until == 0,
           valid_fee(state.fee_bps),
-          state.oz_num > 0,
-          state.oz_den > 0,
+          state.unit_num > 0,
+          state.unit_den > 0,
           // Silver and USDCx must be distinct, real policies: NAV counts
-          // every unit of silver_policy as silver.
-          state.silver_policy != state.usdcx_policy,
-          state.silver_policy != #"",
+          // every unit of rwa_policy as silver.
+          state.rwa_policy != state.usdcx_policy,
+          state.rwa_policy != #"",
+          valid_rwa_names(state.rwa_names),
           state.usdcx_policy != #"",
-          state.silver_policy != policy_id,
+          state.rwa_policy != policy_id,
           state.usdcx_policy != policy_id,
           state.vt_name != state_name,
           !is_own_address(state.fee_address, policy_id),
@@ -145,7 +158,7 @@ validator liquid_vault(seed: OutputReference) {
             initial_vt,
           ),
           assets.quantity_of(output.value, policy_id, state_name) == 1,
-          silver_units(output.value, state.silver_policy) > 0,
+          rwa_units(output.value, state) > 0,
           valid_rebalance_rules(state.rebalance),
           state.last_rebalance_ms == 0,
         }
@@ -188,6 +201,9 @@ validator liquid_vault(seed: OutputReference) {
       when action is {
         Admin -> and {
             list.has(self.extra_signatories, state.admin),
+            // M-1: a bounded validity window, so `lower` is close to "now" and
+            // a pause end / cooldown can not be back-dated.
+            narrow_window(self, state.rules.max_validity_ms),
             valid_fee(next.fee_bps),
             !is_own_address(next.fee_address, own_hash),
             // The closed-market guard can be switched on, never off.
@@ -196,12 +212,13 @@ validator liquid_vault(seed: OutputReference) {
             // Economic fields are frozen.
             next.vt_name == state.vt_name,
             next.vt_supply == state.vt_supply,
-            next.silver_policy == state.silver_policy,
-            next.oz_num == state.oz_num,
-            next.oz_den == state.oz_den,
+            next.rwa_policy == state.rwa_policy,
+            next.rwa_names == state.rwa_names,
+            next.unit_num == state.unit_num,
+            next.unit_den == state.unit_den,
             next.usdcx_policy == state.usdcx_policy,
             next.usdcx_name == state.usdcx_name,
-            next.xag_feed == state.xag_feed,
+            next.price_feed == state.price_feed,
             // The oracle itself is frozen: a swapped Pyth policy would let the
             // admin feed any price and drain the treasury through Redeem.
             next.rules.pyth_id == state.rules.pyth_id,
@@ -226,8 +243,8 @@ validator liquid_vault(seed: OutputReference) {
         Rebalance -> {
           let (lower, _) = pyth_price.validity_bounds(self.validity_range)
           let r = state.rebalance
-          let silver_in = silver_units(input.output.value, state.silver_policy)
-          let silver_out = silver_units(out.value, state.silver_policy)
+          let silver_in = rwa_units(input.output.value, state)
+          let silver_out = rwa_units(out.value, state)
           let usdcx_in = assets.quantity_of(
             input.output.value,
             state.usdcx_policy,
@@ -241,7 +258,7 @@ validator liquid_vault(seed: OutputReference) {
           let d_silver = silver_out - silver_in
           let d_usdcx = usdcx_out - usdcx_in
 
-          let xag = pyth_price.get_price(self, state.xag_feed, state.rules)
+          let xag = pyth_price.get_price(self, state.price_feed, state.rules)
           let mid = xag.value
           let oz_of = fn(units) { oz(units, state) }
           let nav_before = rational.add(
@@ -335,12 +352,13 @@ validator liquid_vault(seed: OutputReference) {
               input.output.value,
             )
 
-          let xag = pyth_price.get_price(self, state.xag_feed, state.rules)
-          expect Some(oz_per_unit) = rational.new(state.oz_num, state.oz_den)
+          let xag = pyth_price.get_price(self, state.price_feed, state.rules)
+          expect Some(oz_per_unit) = rational.new(
+            state.unit_num,
+            state.unit_den,
+          )
           let silver_oz = rational.mul(
-            rational.from_int(
-              silver_units(input.output.value, state.silver_policy),
-            ),
+            rational.from_int(rwa_units(input.output.value, state)),
             oz_per_unit,
           )
           expect Some(usdcx_usd) = rational.new(usdcx_in, usdcx_unit)
@@ -415,6 +433,11 @@ fn is_treasury(output: Output, hash: PolicyId) -> Bool {
   is_at(output, hash) && assets.quantity_of(output.value, hash, state_name) == 1
 }
 
+fn narrow_window(self: Transaction, width_ms: Int) -> Bool {
+  let (lower, upper) = pyth_price.validity_bounds(self.validity_range)
+  upper - lower <= width_ms
+}
+
 fn valid_fee(bps: Int) -> Bool {
   bps >= min_fee_bps && bps <= max_fee_bps
 }
@@ -465,7 +488,7 @@ fn tightens(current: RebalanceRules, next: RebalanceRules) -> Bool {
 
 /// Ounces held in `units` of silver.
 fn oz(units: Int, state: VaultState) -> Rational {
-  expect Some(per_unit) = rational.new(state.oz_num, state.oz_den)
+  expect Some(per_unit) = rational.new(state.unit_num, state.unit_den)
   rational.mul(rational.from_int(units), per_unit)
 }
 
@@ -480,23 +503,56 @@ fn times_bps(x: Rational, bps: Int) -> Rational {
   rational.mul(x, f)
 }
 
-/// The value without ADA, silver (whole policy) and USDCx: must not change in a rebalance.
-fn strip_traded(
-  value: Value,
-  state: VaultState,
-) -> Dict<PolicyId, Dict<AssetName, Int>> {
-  strip_usdcx(value, state)
-    |> assets.to_dict
-    |> dict.delete(state.silver_policy)
+/// The value without ADA, the listed RWA names and USDCx: must not change in a rebalance.
+fn strip_traded(value: Value, state: VaultState) -> Value {
+  list.foldl(
+    state.rwa_names,
+    strip_usdcx(value, state),
+    fn(name, v) {
+      assets.merge(
+        v,
+        assets.from_asset(
+          state.rwa_policy,
+          name,
+          -assets.quantity_of(value, state.rwa_policy, name),
+        ),
+      )
+    },
+  )
 }
 
 fn is_own_address(address: Address, hash: ByteArray) -> Bool {
   address.payment_credential == Script(hash)
 }
 
-/// Total units of the silver policy held (each unit = oz_num/oz_den ounces).
-pub fn silver_units(value: Value, policy: PolicyId) -> Int {
-  dict.foldl(assets.tokens(value, policy), 0, fn(_, q, acc) { acc + q })
+/// Units of the vault's RWA held: only the listed asset names of rwa_policy
+/// count (each unit = unit_num/unit_den feed units). Other names under the
+/// same policy are not the vault's asset and can never enter the treasury
+/// through a trade (M-4: no unbounded name growth, no foreign NFTs in NAV).
+pub fn rwa_units(value: Value, state: VaultState) -> Int {
+  list.foldl(
+    state.rwa_names,
+    0,
+    fn(name, acc) { acc + assets.quantity_of(value, state.rwa_policy, name) },
+  )
+}
+
+/// 1..max_rwa_names names, strictly ascending (so no duplicates).
+fn valid_rwa_names(names: List<AssetName>) -> Bool {
+  let n = list.length(names)
+  and {
+    n >= 1,
+    n <= max_rwa_names,
+    strictly_ascending(names),
+  }
+}
+
+fn strictly_ascending(names: List<AssetName>) -> Bool {
+  when names is {
+    [a, b, ..rest] ->
+      bytearray.compare(a, b) == Less && strictly_ascending([b, ..rest])
+    _ -> True
+  }
 }
 
 fn strip_usdcx(value: Value, state: VaultState) -> Value {

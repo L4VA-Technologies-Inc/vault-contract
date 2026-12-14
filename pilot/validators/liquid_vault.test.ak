@@ -1,4 +1,3 @@
-use aiken/collection/dict
 use aiken/interval.{Finite, Interval, IntervalBound}
 use aiken/math/rational
 use cardano/address.{Address, Script, VerificationKey}
@@ -71,12 +70,13 @@ fn state(supply: Int) -> VaultState {
     admin: admin_key,
     vt_name: "TSLVRL",
     vt_supply: supply,
-    silver_policy: silver,
-    oz_num: 1,
-    oz_den: 1,
+    rwa_policy: silver,
+    rwa_names: ["TotoSilver1"],
+    unit_num: 1,
+    unit_den: 1,
     usdcx_policy: usdcx,
     usdcx_name,
-    xag_feed: 1,
+    price_feed: 1,
     rules: rules(),
     fee_bps: 100,
     fee_address: key_addr(#"fee0"),
@@ -526,13 +526,22 @@ test init_with_loose_price_rules_fails() fail {
   )
 }
 
-test silver_units_counts_all_names() {
-  let v = assets.from_asset(silver, "a", 2)
-    |> assets.add(silver, "b", 3)
+test rwa_units_count_only_listed_names() {
+  let v = assets.from_asset(silver, "TotoSilver1", 2)
+    |> assets.add(silver, "Junk", 3)
     |> assets.add(usdcx, usdcx_name, 9)
-  liquid_vault.silver_units(v, silver) == 5 && dict.size(
-    assets.tokens(v, silver),
-  ) == 2
+  liquid_vault.rwa_units(v, state(supply)) == 2
+}
+
+test rwa_units_sum_several_listed_names() {
+  let s = VaultState {
+    ..state(supply),
+    rwa_names: ["TotoSilver1", "TotoSilver2"],
+  }
+  let v = assets.from_asset(silver, "TotoSilver1", 2)
+    |> assets.add(silver, "TotoSilver2", 3)
+    |> assets.add(silver, "Junk", 7)
+  liquid_vault.rwa_units(v, s) == 5
 }
 
 // ---------------------------------------------------------------------------
@@ -552,7 +561,7 @@ test init_shared_silver_and_usdcx_policy_fails() fail {
 }
 
 test init_ada_as_silver_fails() fail {
-  init_with(VaultState { ..state(28_000_000), silver_policy: #"" })
+  init_with(VaultState { ..state(28_000_000), rwa_policy: #"" })
 }
 
 test init_vt_named_state_fails() fail {
@@ -1129,4 +1138,113 @@ test init_with_short_rebalance_gap_fails() fail {
 
 test init_with_rebalance_clock_set_fails() fail {
   init_with(VaultState { ..state(28), last_rebalance_ms: 5 })
+}
+
+// ---------------------------------------------------------------------------
+// Review 2026-12-14: M-1 (back-dated admin window), M-2 (fee floor),
+// M-4 (exact RWA asset names)
+
+test init_without_rwa_names_fails() fail {
+  init_with(VaultState { ..state(28_000_000), rwa_names: [] })
+}
+
+test init_unsorted_rwa_names_fails() fail {
+  init_with(VaultState { ..state(28_000_000), rwa_names: ["b", "TotoSilver1"] })
+}
+
+test init_duplicate_rwa_names_fails() fail {
+  init_with(
+    VaultState {
+      ..state(28_000_000),
+      rwa_names: ["TotoSilver1", "TotoSilver1"],
+    },
+  )
+}
+
+test init_too_many_rwa_names_fails() fail {
+  init_with(
+    VaultState {
+      ..state(28_000_000),
+      rwa_names: ["TotoSilver1", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"],
+    },
+  )
+}
+
+test init_with_eight_rwa_names() {
+  init_with(
+    VaultState {
+      ..state(28_000_000),
+      rwa_names: ["TotoSilver1", "a1", "a2", "a3", "a4", "a5", "a6", "a7"],
+    },
+  )
+}
+
+test init_holding_only_unlisted_name_fails() fail {
+  init_with(VaultState { ..state(28_000_000), rwa_names: ["Other"] })
+}
+
+test admin_cannot_change_rwa_names() fail {
+  let next = VaultState { ..state(supply), rwa_names: ["Junk", "TotoSilver1"] }
+  spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
+}
+
+test rebalance_with_unlisted_name_of_rwa_policy_fails() fail {
+  // Counterparty pays with another (cheap) name under the same policy.
+  let s = rb_state(0, 0)
+  let v_out = treasury_value(rb_silver, rb_usdcx - buy2_max)
+    |> assets.add(silver, "Junk", 2)
+  let tx = trade_tx(
+    [treasury_in(s, treasury_value(rb_silver, rb_usdcx))],
+    [treasury_out(VaultState { ..s, last_rebalance_ms: ts - 10_000 }, v_out)],
+    assets.zero,
+    [admin_key],
+  )
+  spend(Rebalance, tx)
+}
+
+test unpause_with_backdated_window_fails() fail {
+  // M-1: lower bound two days back would record the pause as ended then,
+  // so the cooldown is already over and a new pause can start at once.
+  let s = VaultState { ..state(supply), paused_until: ts + 5 * day }
+  let lower = ts - 2 * day
+  let tx = Transaction {
+    ..transaction.placeholder,
+    inputs: [treasury_in(s, treasury_value(2, usdcx_held))],
+    outputs: [
+      treasury_out(
+        VaultState { ..s, paused_until: lower },
+        treasury_value(2, usdcx_held),
+      ),
+    ],
+    extra_signatories: [admin_key],
+    validity_range: window(lower, ts + 10_000),
+  }
+  spend(Admin, tx)
+}
+
+test admin_with_window_at_limit() {
+  let s = state(supply)
+  let tx = Transaction {
+    ..transaction.placeholder,
+    inputs: [treasury_in(s, treasury_value(2, usdcx_held))],
+    outputs: [
+      treasury_out(
+        VaultState { ..s, fee_bps: 50 },
+        treasury_value(2, usdcx_held),
+      ),
+    ],
+    extra_signatories: [admin_key],
+    validity_range: window(ts, ts + 300_000),
+  }
+  spend(Admin, tx)
+}
+
+test admin_fee_below_new_floor_fails() fail {
+  let next = VaultState { ..state(supply), fee_bps: 29 }
+  spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
+}
+
+test admin_fee_at_floor() {
+  let next = VaultState { ..state(supply), fee_bps: 30 }
+  spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
 }

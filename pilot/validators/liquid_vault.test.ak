@@ -1148,19 +1148,6 @@ test init_without_rwa_names_fails() fail {
   init_with(VaultState { ..state(28_000_000), rwa_names: [] })
 }
 
-test init_unsorted_rwa_names_fails() fail {
-  init_with(VaultState { ..state(28_000_000), rwa_names: ["b", "TotoSilver1"] })
-}
-
-test init_duplicate_rwa_names_fails() fail {
-  init_with(
-    VaultState {
-      ..state(28_000_000),
-      rwa_names: ["TotoSilver1", "TotoSilver1"],
-    },
-  )
-}
-
 test init_too_many_rwa_names_fails() fail {
   init_with(
     VaultState {
@@ -1247,4 +1234,12 @@ test admin_fee_below_new_floor_fails() fail {
 test admin_fee_at_floor() {
   let next = VaultState { ..state(supply), fee_bps: 30 }
   spend(Admin, admin_tx(next, treasury_value(2, usdcx_held), [admin_key]))
+}
+
+test rwa_units_duplicate_name_counts_once() {
+  let s = VaultState {
+    ..state(supply),
+    rwa_names: ["TotoSilver1", "TotoSilver1"],
+  }
+  liquid_vault.rwa_units(assets.from_asset(silver, "TotoSilver1", 2), s) == 2
 }

@@ -18,11 +18,10 @@
 ////         counterparty, priced against the Pyth mid price inside the tx. Size, slippage,
 ////         frequency and the USDCx redeem reserve are capped by the datum.
 
-use aiken/collection/dict
+use aiken/collection/dict.{Dict}
 use aiken/collection/list
 use aiken/crypto.{VerificationKeyHash}
 use aiken/math/rational.{Rational}
-use aiken/primitive/bytearray
 use cardano/address.{Address, Script}
 use cardano/assets.{AssetName, PolicyId, Value}
 use cardano/transaction.{
@@ -84,10 +83,10 @@ pub type VaultState {
   vt_name: AssetName,
   vt_supply: Int,
   rwa_policy: PolicyId,
-  /// Exact asset names of rwa_policy that are the vault's asset (sorted,
-  /// unique, at most max_rwa_names). Fungible RWA: one name; NFT bars: a few.
+  /// Exact asset names of rwa_policy that are the vault's asset (1 to
+  /// max_rwa_names). Fungible RWA: one name; NFT bars: a few.
   rwa_names: List<AssetName>,
-  /// Feed quote units (e.g. troy ounces for XAU/USD) per RWA unit per silver NFT unit, as a fraction (e.g. 1/1).
+  /// Feed quote units (e.g. troy ounces for XAU/USD) per RWA unit, as a fraction (e.g. 1/1).
   unit_num: Int,
   unit_den: Int,
   usdcx_policy: PolicyId,
@@ -209,19 +208,19 @@ validator liquid_vault(seed: OutputReference) {
             // The closed-market guard can be switched on, never off.
             next.rules.reject_closed_market || !state.rules.reject_closed_market,
             valid_pause_change(state.paused_until, next.paused_until, self),
-            // Economic fields are frozen.
-            next.vt_name == state.vt_name,
-            next.vt_supply == state.vt_supply,
-            next.rwa_policy == state.rwa_policy,
-            next.rwa_names == state.rwa_names,
-            next.unit_num == state.unit_num,
-            next.unit_den == state.unit_den,
-            next.usdcx_policy == state.usdcx_policy,
-            next.usdcx_name == state.usdcx_name,
-            next.price_feed == state.price_feed,
-            // The oracle itself is frozen: a swapped Pyth policy would let the
-            // admin feed any price and drain the treasury through Redeem.
-            next.rules.pyth_id == state.rules.pyth_id,
+            // Only admin, fee, fee address, pause, price rules (not the Pyth
+            // policy) and rebalance limits may change: economic fields, the
+            // oracle and the rebalance counter are frozen. A swapped Pyth policy
+            // would let the admin feed any price and drain the treasury.
+            next == VaultState {
+              ..state,
+              admin: next.admin,
+              fee_bps: next.fee_bps,
+              fee_address: next.fee_address,
+              paused_until: next.paused_until,
+              rules: PriceRules { ..next.rules, pyth_id: state.rules.pyth_id },
+              rebalance: next.rebalance,
+            },
             next.rules.max_age_ms > 0,
             next.rules.max_age_ms <= max_price_age_ms,
             next.rules.max_validity_ms > 0,
@@ -229,7 +228,6 @@ validator liquid_vault(seed: OutputReference) {
             // Rebalance limits can only get stricter; the counter is not admin's.
             valid_rebalance_rules(next.rebalance),
             tightens(state.rebalance, next.rebalance),
-            next.last_rebalance_ms == state.last_rebalance_ms,
             // Assets stay; extra ADA is fine.
             assets.without_lovelace(out.value) == assets.without_lovelace(
               input.output.value,
@@ -318,6 +316,7 @@ validator liquid_vault(seed: OutputReference) {
               input.output.value,
             ),
             silver_out >= 1,
+            only_listed_rwa(out.value, state),
             // Size cap at mid price, against NAV before the trade.
             rational.compare(traded_usd, times_bps(nav_before, r.max_trade_bps)) != Greater,
             price_ok,
@@ -503,21 +502,23 @@ fn times_bps(x: Rational, bps: Int) -> Rational {
   rational.mul(x, f)
 }
 
-/// The value without ADA, the listed RWA names and USDCx: must not change in a rebalance.
-fn strip_traded(value: Value, state: VaultState) -> Value {
-  list.foldl(
-    state.rwa_names,
-    strip_usdcx(value, state),
-    fn(name, v) {
-      assets.merge(
-        v,
-        assets.from_asset(
-          state.rwa_policy,
-          name,
-          -assets.quantity_of(value, state.rwa_policy, name),
-        ),
-      )
-    },
+/// The value without ADA, the RWA policy and USDCx: must not change in a rebalance.
+/// Which RWA names may sit in the treasury is checked by only_listed_rwa.
+fn strip_traded(
+  value: Value,
+  state: VaultState,
+) -> Dict<PolicyId, Dict<AssetName, Int>> {
+  strip_usdcx(value, state)
+    |> assets.to_dict
+    |> dict.delete(state.rwa_policy)
+}
+
+/// M-4: under the RWA policy the treasury holds only the listed names, so a
+/// counterparty can not pay with another (cheap) name or bloat the value.
+fn only_listed_rwa(value: Value, state: VaultState) -> Bool {
+  list.all(
+    dict.keys(assets.tokens(value, state.rwa_policy)),
+    fn(name) { list.has(state.rwa_names, name) },
   )
 }
 
@@ -530,29 +531,24 @@ fn is_own_address(address: Address, hash: ByteArray) -> Bool {
 /// same policy are not the vault's asset and can never enter the treasury
 /// through a trade (M-4: no unbounded name growth, no foreign NFTs in NAV).
 pub fn rwa_units(value: Value, state: VaultState) -> Int {
-  list.foldl(
-    state.rwa_names,
+  // Iterates the value's own names, so a duplicate in rwa_names never counts twice.
+  dict.foldl(
+    assets.tokens(value, state.rwa_policy),
     0,
-    fn(name, acc) { acc + assets.quantity_of(value, state.rwa_policy, name) },
+    fn(name, q, acc) {
+      if list.has(state.rwa_names, name) {
+        acc + q
+      } else {
+        acc
+      }
+    },
   )
 }
 
-/// 1..max_rwa_names names, strictly ascending (so no duplicates).
+/// 1..max_rwa_names names (duplicates are harmless: see rwa_units).
 fn valid_rwa_names(names: List<AssetName>) -> Bool {
   let n = list.length(names)
-  and {
-    n >= 1,
-    n <= max_rwa_names,
-    strictly_ascending(names),
-  }
-}
-
-fn strictly_ascending(names: List<AssetName>) -> Bool {
-  when names is {
-    [a, b, ..rest] ->
-      bytearray.compare(a, b) == Less && strictly_ascending([b, ..rest])
-    _ -> True
-  }
+  n >= 1 && n <= max_rwa_names
 }
 
 fn strip_usdcx(value: Value, state: VaultState) -> Value {

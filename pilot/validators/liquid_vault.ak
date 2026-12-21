@@ -424,20 +424,20 @@ validator liquid_vault(seed: OutputReference) {
   }
 }
 
-fn is_at(output: Output, hash: ByteArray) -> Bool {
+pub fn is_at(output: Output, hash: ByteArray) -> Bool {
   output.address.payment_credential == Script(hash)
 }
 
-fn is_treasury(output: Output, hash: PolicyId) -> Bool {
+pub fn is_treasury(output: Output, hash: PolicyId) -> Bool {
   is_at(output, hash) && assets.quantity_of(output.value, hash, state_name) == 1
 }
 
-fn narrow_window(self: Transaction, width_ms: Int) -> Bool {
+pub fn narrow_window(self: Transaction, width_ms: Int) -> Bool {
   let (lower, upper) = pyth_price.validity_bounds(self.validity_range)
   upper - lower <= width_ms
 }
 
-fn valid_fee(bps: Int) -> Bool {
+pub fn valid_fee(bps: Int) -> Bool {
   bps >= min_fee_bps && bps <= max_fee_bps
 }
 
@@ -447,7 +447,7 @@ fn valid_fee(bps: Int) -> Bool {
 ///    the pause (and the cooldown after it) is recorded, never erased;
 ///  * start a new pause: it ends within max_pause_ms of the tx and starts at
 ///    least pause_cooldown_ms after the previous pause ended.
-fn valid_pause_change(current: Int, next: Int, self: Transaction) -> Bool {
+pub fn valid_pause_change(current: Int, next: Int, self: Transaction) -> Bool {
   let (lower, upper) = pyth_price.validity_bounds(self.validity_range)
   or {
     next == current,
@@ -463,7 +463,7 @@ fn valid_pause_change(current: Int, next: Int, self: Transaction) -> Bool {
   }
 }
 
-fn valid_rebalance_rules(r: RebalanceRules) -> Bool {
+pub fn valid_rebalance_rules(r: RebalanceRules) -> Bool {
   and {
     r.max_trade_bps > 0,
     r.max_trade_bps <= max_trade_bps_cap,
@@ -476,7 +476,7 @@ fn valid_rebalance_rules(r: RebalanceRules) -> Bool {
 }
 
 /// `next` is at least as strict as `current` on every limit.
-fn tightens(current: RebalanceRules, next: RebalanceRules) -> Bool {
+pub fn tightens(current: RebalanceRules, next: RebalanceRules) -> Bool {
   and {
     next.max_trade_bps <= current.max_trade_bps,
     next.max_slippage_bps <= current.max_slippage_bps,
@@ -486,18 +486,18 @@ fn tightens(current: RebalanceRules, next: RebalanceRules) -> Bool {
 }
 
 /// Ounces held in `units` of silver.
-fn oz(units: Int, state: VaultState) -> Rational {
+pub fn oz(units: Int, state: VaultState) -> Rational {
   expect Some(per_unit) = rational.new(state.unit_num, state.unit_den)
   rational.mul(rational.from_int(units), per_unit)
 }
 
 /// USD value of USDCx base units (1:1 peg).
-fn usd(units: Int) -> Rational {
+pub fn usd(units: Int) -> Rational {
   expect Some(u) = rational.new(units, usdcx_unit)
   u
 }
 
-fn times_bps(x: Rational, bps: Int) -> Rational {
+pub fn times_bps(x: Rational, bps: Int) -> Rational {
   expect Some(f) = rational.new(bps, 10_000)
   rational.mul(x, f)
 }
@@ -522,7 +522,7 @@ fn only_listed_rwa(value: Value, state: VaultState) -> Bool {
   )
 }
 
-fn is_own_address(address: Address, hash: ByteArray) -> Bool {
+pub fn is_own_address(address: Address, hash: ByteArray) -> Bool {
   address.payment_credential == Script(hash)
 }
 
@@ -551,7 +551,7 @@ fn valid_rwa_names(names: List<AssetName>) -> Bool {
   n >= 1 && n <= max_rwa_names
 }
 
-fn strip_usdcx(value: Value, state: VaultState) -> Value {
+pub fn strip_usdcx(value: Value, state: VaultState) -> Value {
   value
     |> assets.without_lovelace
     |> assets.merge(
@@ -564,7 +564,7 @@ fn strip_usdcx(value: Value, state: VaultState) -> Value {
 }
 
 /// The fee address receives at least `fee` USDCx in this tx (no-op when fee is 0).
-fn fee_paid(outputs: List<Output>, state: VaultState, fee: Int) -> Bool {
+pub fn fee_paid(outputs: List<Output>, state: VaultState, fee: Int) -> Bool {
   if fee <= 0 {
     True
   } else {
@@ -588,7 +588,7 @@ fn fee_paid(outputs: List<Output>, state: VaultState, fee: Int) -> Bool {
 }
 
 /// Pairs of the two Init tokens in the order dict.to_pairs returns them.
-fn sorted_pairs(
+pub fn sorted_pairs(
   a: AssetName,
   qa: Int,
   b: AssetName,

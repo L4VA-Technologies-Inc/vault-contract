@@ -1106,8 +1106,18 @@ test admin_can_lower_weight_caps() {
   admin(admin_tx(next, held(), [admin_key]))
 }
 
-test admin_cannot_raise_weight_cap() fail {
-  let next = BasketState { ..state(supply), max_weights: [6_001, 7_000] }
+test admin_can_raise_weight_caps() {
+  let next = BasketState { ..state(supply), max_weights: [10_000, 9_000] }
+  admin(admin_tx(next, held(), [admin_key]))
+}
+
+test admin_weight_cap_above_100pct_fails() fail {
+  let next = BasketState { ..state(supply), max_weights: [10_001, 7_000] }
+  admin(admin_tx(next, held(), [admin_key]))
+}
+
+test admin_cannot_add_a_weight() fail {
+  let next = BasketState { ..state(supply), max_weights: [6_000, 7_000, 1] }
   admin(admin_tx(next, held(), [admin_key]))
 }
 

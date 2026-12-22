@@ -9,7 +9,8 @@
 //// Rebalance: one asset <-> USDCx with a counterparty at the Pyth mid price;
 ////            size, slippage, frequency, USDCx reserve and the asset's
 ////            weight cap are checked.
-//// Admin:     pause, fee, price rules, admin key; limits only tighter.
+//// Admin:     pause, fee, price rules, admin key, weight caps (any 0..100%);
+////            rebalance limits only tighter.
 //// Admin can never move assets.
 
 use aiken/collection/dict
@@ -18,8 +19,8 @@ use aiken/math/rational
 use basket/basket.{
   BasketState, Buy, Init, MintAction, RebalanceAction, Redeem, Trade,
   TradeAction, TreasuryAction, UseAdmin, UseRebalance, UseTrade, fee_paid,
-  has_state, holds_ada, is_ada, lowers, mid, min_treasury_lovelace, nav, no_mint,
-  prices, runs, state_name, strip_traded, strip_usdcx, times_bps, treasury_io,
+  has_state, holds_ada, is_ada, mid, min_treasury_lovelace, nav, no_mint, prices,
+  runs, state_name, strip_traded, strip_usdcx, times_bps, treasury_io,
   treasury_state, units_of, usd, usdcx_of, valid_config, valid_weights,
   value_usd,
 }
@@ -270,8 +271,8 @@ validator rebalance(policy: PolicyId) {
   }
 }
 
-/// Pause, fee, fee address, price rules, rebalance limits, weight caps and
-/// the admin key. Config, supply and the rebalance clock are frozen; assets
+/// Pause, fee, fee address, price rules, rebalance limits (only tighter),
+/// weight caps (any value) and the admin key. Config, supply and the rebalance clock are frozen; assets
 /// stay (ADA may grow).
 validator admin(policy: PolicyId) {
   withdraw(_action: Data, _account: Credential, self: Transaction) {
@@ -299,7 +300,9 @@ validator admin(policy: PolicyId) {
       next.max_validity_ms <= max_validity_ms,
       valid_rebalance_rules(next.rebalance),
       tightens(s.rebalance, next.rebalance),
-      lowers(s.max_weights, next.max_weights),
+      // Weight caps are configuration (as on the RH vaults): any value 0..100%,
+      // one per asset. Trades stay priced by Pyth within the rebalance limits.
+      valid_weights(next.max_weights, s.config),
       assets.without_lovelace(out.value) == assets.without_lovelace(input.value),
       assets.lovelace_of(out.value) >= assets.lovelace_of(input.value),
       no_mint(self, policy),

@@ -82,7 +82,7 @@ pub type BasketState {
   max_validity_ms: Int,
   rebalance: RebalanceRules,
   /// Max share of NAV per asset after a rebalance purchase, bps; same order
-  /// as config.assets. Admin may only lower them.
+  /// as config.assets. Configuration: admin sets any value 0..10000.
   max_weights: List<Int>,
   /// Lower validity bound of the last rebalance tx (0 = never).
   last_rebalance_ms: Int,
@@ -357,15 +357,6 @@ pub fn valid_weights(ws: List<Int>, c: BasketConfig) -> Bool {
     ws,
     fn(w) { w >= 0 && w <= 10_000 },
   )
-}
-
-/// Every new weight cap is at most the old one.
-pub fn lowers(current: List<Int>, next: List<Int>) -> Bool {
-  when (current, next) is {
-    ([], []) -> True
-    ([c, ..cs], [n, ..ns]) -> n <= c && lowers(cs, ns)
-    _ -> False
-  }
 }
 
 pub fn holds_ada(c: BasketConfig) -> Bool {

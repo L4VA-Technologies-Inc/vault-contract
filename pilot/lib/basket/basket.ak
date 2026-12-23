@@ -2,16 +2,18 @@
 ////
 //// One vault holds up to max_assets assets plus USDCx. An asset is an exact
 //// token (policy + name) or ADA itself (policy #"", name #""). Each asset is
-//// priced by its own Pyth Pro feed; NAV is the sum of all of them plus USDCx.
+//// priced by its own Pyth Pro feed; NAV is the sum of all of them plus USDCx
+//// at $1, and the USDC/USD feed must confirm that $1.
 ////
 //// Scripts (validators/basket_vault.ak), all parameterised by the vault's
 //// mint policy except the mint policy itself (by its seed):
 ////   mint      - state NFT + VT; Init; buy/redeem only next to `trade`
 ////   treasury  - spend: lets the treasury move only next to the logic script
 ////               its redeemer names
-////   trade     - withdraw-zero: buy / redeem against NAV
+////   trade     - withdraw-zero: buy / redeem against NAV, redeem in kind
 ////   rebalance - withdraw-zero: one asset <-> USDCx at the Pyth mid price
-////   admin     - withdraw-zero: pause, fee, limits (only tighter)
+////   admin     - withdraw-zero: pause, fee, keys, weight caps, limits (only
+////               tighter)
 //// The logic script hashes are part of the frozen config in the datum (set
 //// at Init, checked off chain at registration), which avoids a cycle between
 //// script parameters.
@@ -21,7 +23,7 @@ use aiken/collection/list
 use aiken/collection/pairs
 use aiken/crypto.{ScriptHash, VerificationKeyHash}
 use aiken/math/rational.{Rational}
-use basket/limits.{RebalanceRules}
+use basket/limits.{RebalanceRules, min_vt}
 use cardano/address.{Address, Script}
 use cardano/assets.{AssetName, PolicyId, Value}
 use cardano/transaction.{InlineDatum, Input, Output, Transaction}
@@ -61,6 +63,8 @@ pub type BasketConfig {
   assets: List<BasketAsset>,
   usdcx_policy: PolicyId,
   usdcx_name: AssetName,
+  /// Pyth Pro feed id of USDC/USD: priced trades stop when it leaves $1.
+  usdcx_feed: Int,
   /// Policy id of the Pyth State NFT.
   pyth_id: PolicyId,
   vt_name: AssetName,
@@ -72,7 +76,11 @@ pub type BasketConfig {
 
 pub type BasketState {
   config: BasketConfig,
+  /// Operating key. Never enough alone, except to start a pause.
   admin: VerificationKeyHash,
+  /// Second, independent key: co-signs every rebalance and admin change, and
+  /// can start a pause alone. Always different from `admin`.
+  approver: VerificationKeyHash,
   vt_supply: Int,
   fee_bps: Int,
   fee_address: Address,
@@ -105,6 +113,9 @@ pub type TreasuryAction {
 pub type TradeAction {
   Buy
   Redeem
+  /// Burn VT for a share of every asset. Needs no price, no Pyth, no admin,
+  /// and works while the vault is paused: the exit that is always open.
+  RedeemInKind
 }
 
 /// Rebalance (withdraw-zero) redeemer: position of the traded asset in
@@ -187,26 +198,49 @@ pub fn usdcx_of(value: Value, c: BasketConfig) -> Int {
   assets.quantity_of(value, c.usdcx_policy, c.usdcx_name)
 }
 
-/// Verified, fresh prices of every asset, in config order. Pyth's updates are
-/// parsed once.
-pub fn prices(self: Transaction, s: BasketState) -> List<Price> {
+/// Verified, fresh prices: every asset in config order, and USDC/USD. All
+/// come from ONE Pyth update: with several, a user could pick a different
+/// moment for each asset.
+pub fn prices(self: Transaction, s: BasketState) -> (List<Price>, Price) {
   let updates = pyth.get_updates(s.config.pyth_id, self)
-  list.map(
-    s.config.assets,
-    fn(a) {
-      pyth_price.price_from_updates(
-        updates,
-        a.feed,
-        self.validity_range,
-        PriceRules {
-          pyth_id: s.config.pyth_id,
-          max_age_ms: s.max_age_ms,
-          max_validity_ms: s.max_validity_ms,
-          reject_closed_market: a.reject_closed_market,
-        },
-      )
-    },
+  expect [_] = updates
+  let price = fn(feed, reject_closed_market) {
+    let p = pyth_price.price_from_updates(
+      updates,
+      feed,
+      self.validity_range,
+      PriceRules {
+        pyth_id: s.config.pyth_id,
+        max_age_ms: s.max_age_ms,
+        max_validity_ms: s.max_validity_ms,
+        reject_closed_market,
+      },
+    )
+    // Pyth encodes "no confidence" as zero: without it there is no price band.
+    expect rational.compare(p.confidence, rational.zero) == Greater
+    p
+  }
+  (
+    list.map(s.config.assets, fn(a) { price(a.feed, a.reject_closed_market) }),
+    price(s.config.usdcx_feed, False),
   )
+}
+
+/// USDCx is booked at $1. The vault takes USDCx only while USDC is worth at
+/// least $0.99, and pays it out at $1 only while it is worth at most $1.01
+/// (each side at the unfavourable edge of the band).
+pub fn peg_holds(usdc: Price, vault_receives: Bool) -> Bool {
+  if vault_receives {
+    rational.compare(
+      pyth_price.price_low(usdc),
+      times_bps(rational.from_int(1), 9_900),
+    ) != Less
+  } else {
+    rational.compare(
+      pyth_price.price_high(usdc),
+      times_bps(rational.from_int(1), 10_100),
+    ) != Greater
+  }
 }
 
 /// USD value of `units` base units of asset `a` at price `px` (USD per feed unit).
@@ -281,24 +315,94 @@ pub fn strip_traded(value: Value, c: BasketConfig, a: BasketAsset) -> Value {
   }
 }
 
-/// The fee address receives at least `fee` USDCx in this tx.
-pub fn fee_paid(outputs: List<Output>, s: BasketState, fee: Int) -> Bool {
-  if fee <= 0 {
-    True
+/// The fee address receives at least `fee` USDCx in this tx, in outputs whose
+/// inline datum is this vault's policy id. The tag stops one output from
+/// paying the fee of several vaults that share a fee address.
+pub fn fee_paid(
+  outputs: List<Output>,
+  policy: PolicyId,
+  s: BasketState,
+  fee: Int,
+) -> Bool {
+  let tag: Data = policy
+  let paid = list.foldl(
+    outputs,
+    0,
+    fn(o, acc) {
+      if o.address == s.fee_address && o.datum == InlineDatum(tag) {
+        acc + usdcx_of(o.value, s.config)
+      } else {
+        acc
+      }
+    },
+  )
+  paid >= fee
+}
+
+/// Redeem in kind: burning `burned` of `supply` takes at most that share of
+/// every asset and of USDCx, less the fee, rounded down. The fee stays in the
+/// vault for the remaining holders; the last holder pays none. Taking less is
+/// allowed, so one token that cannot move does not lock the others. ADA above
+/// the treasury floor is shared when it is a basket asset, else it stays.
+pub fn in_kind_ok(
+  before: Value,
+  after: Value,
+  s: BasketState,
+  burned: Int,
+) -> Bool {
+  let c = s.config
+  let supply = s.vt_supply
+  let share_bps = if burned == supply {
+    10_000
   } else {
-    let paid = list.foldl(
-      outputs,
-      0,
-      fn(o, acc) {
-        if o.address == s.fee_address {
-          acc + usdcx_of(o.value, s.config)
-        } else {
-          acc
-        }
-      },
-    )
-    paid >= fee
+    10_000 - s.fee_bps
   }
+  let within = fn(held, left, spendable) {
+    left <= held && ( held - left ) * supply * 10_000 <= spendable * burned * share_bps
+  }
+  let usdcx_held = usdcx_of(before, c)
+  and {
+    burned <= supply,
+    burned >= min_vt || burned == supply,
+    within(usdcx_held, usdcx_of(after, c), usdcx_held),
+    list.all(
+      c.assets,
+      fn(a) {
+        let held = units_of(before, a)
+        let spendable = if is_ada(a) {
+          held - min_treasury_lovelace
+        } else {
+          held
+        }
+        within(held, units_of(after, a), spendable)
+      },
+    ),
+    holds_ada(c) || assets.lovelace_of(after) >= assets.lovelace_of(before),
+    // Nothing but the config's assets moves.
+    strip_all(after, c) == strip_all(before, c),
+  }
+}
+
+/// Value without ADA, USDCx and every basket asset.
+fn strip_all(value: Value, c: BasketConfig) -> Value {
+  list.foldl(
+    c.assets,
+    strip_usdcx(value, c),
+    fn(a, v) {
+      if is_ada(a) {
+        v
+      } else {
+        assets.merge(
+          v,
+          assets.from_asset(a.policy, a.name, -units_of(value, a)),
+        )
+      }
+    },
+  )
+}
+
+pub fn signed(self: Transaction, key: VerificationKeyHash) -> Bool {
+  list.has(self.extra_signatories, key)
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +438,7 @@ pub fn valid_config(c: BasketConfig, own: PolicyId) -> Bool {
     distinct(c.assets),
     c.usdcx_policy != #"",
     c.usdcx_policy != own,
+    c.usdcx_feed >= 0,
     c.vt_name != state_name,
     c.trade != c.rebalance,
     c.trade != c.admin_logic,

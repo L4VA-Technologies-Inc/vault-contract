@@ -4,7 +4,7 @@
 use aiken/cbor
 use basket/basket.{
   BasketAsset, BasketConfig, BasketState, Buy, Init, RebalanceAction, Redeem,
-  Trade, UseAdmin, UseRebalance, UseTrade,
+  RedeemInKind, Trade, UseAdmin, UseRebalance, UseTrade,
 }
 use basket/limits.{RebalanceRules}
 use cardano/address.{Address, Inline, VerificationKey}
@@ -32,6 +32,7 @@ fn golden_state() -> BasketState {
       ],
       usdcx_policy: #"1f3aec8bfe7ea4fe14c5f121e2a92e301afe414147860d557cac7e34",
       usdcx_name: #"5553444378",
+      usdcx_feed: 7,
       pyth_id: #"c935c937d0deda8975142c7b77aeef8f8cd48791e89a8ca7a0edc154",
       vt_name: "TBSKT",
       trade: #"11111111111111111111111111111111111111111111111111111111",
@@ -39,6 +40,7 @@ fn golden_state() -> BasketState {
       admin_logic: #"33333333333333333333333333333333333333333333333333333333",
     },
     admin: #"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    approver: #"dddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
     vt_supply: 1000000000,
     fee_bps: 100,
     fee_address: Address {
@@ -76,6 +78,7 @@ test basket_golden_vectors() {
   trace @"use_admin": cbor.serialise(UseAdmin)
   trace @"buy": cbor.serialise(Buy)
   trace @"redeem": cbor.serialise(Redeem)
+  trace @"redeem_in_kind": cbor.serialise(RedeemInKind)
   trace @"rebalance_1": cbor.serialise(RebalanceAction { index: 1 })
   True
 }

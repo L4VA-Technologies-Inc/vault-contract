@@ -1,6 +1,6 @@
-//// Bounds shared by the basket vault scripts (same values and rules as the
-//// single-asset template liquid_vault.ak v5, which keeps its own copy so its
-//// compiled code never changes).
+//// Bounds shared by the basket vault scripts. Other templates keep their own
+//// copy, so their compiled code never changes. Every setting has a floor and
+//// a ceiling.
 
 use aiken/collection/dict
 use aiken/interval.{Finite, Interval, IntervalBound}
@@ -18,18 +18,37 @@ pub const max_pause_ms = 604_800_000
 
 pub const pause_cooldown_ms = 86_400_000
 
-/// Hard limits on price freshness rules.
+/// Hard limits on price freshness rules. The minimums keep trades possible: a
+/// tx must reach a block (~20 s apart) before its price is too old, and a
+/// window below one slot (1000 ms) would fit no tx at all.
+pub const min_price_age_ms = 45_000
+
 pub const max_price_age_ms = 60_000
+
+pub const min_validity_ms = 240_000
 
 pub const max_validity_ms = 600_000
 
-/// Rebalance bounds: one trade at most half of NAV, slippage at most 5%,
-/// trades at least one hour apart.
-pub const max_trade_bps_cap = 5_000
+/// Rebalance bounds: one trade 5% .. 25% of NAV, slippage at most 1%, trades
+/// 12 hours .. 30 days apart, USDCx reserve at most half of NAV. Admin can
+/// only tighten, so the strict ends must still allow rebalancing.
+pub const min_trade_bps_floor = 500
 
-pub const max_slippage_bps_cap = 500
+pub const max_trade_bps_cap = 2_500
 
-pub const min_rebalance_gap_floor_ms = 3_600_000
+pub const max_slippage_bps_cap = 100
+
+pub const min_rebalance_gap_floor_ms = 43_200_000
+
+pub const max_rebalance_gap_ms = 2_592_000_000
+
+pub const max_reserve_bps_cap = 5_000
+
+/// Smallest buy or redeem, USDCx base units (1 USDCx).
+pub const min_trade_usdcx = 1_000_000
+
+/// Smallest first supply and smallest in-kind redeem, VT base units (1 VT).
+pub const min_vt = 1_000_000
 
 /// Limits of the Rebalance action. Admin may only tighten them.
 pub type RebalanceRules {
@@ -63,6 +82,20 @@ pub fn valid_fee(bps: Int) -> Bool {
   bps >= min_fee_bps && bps <= max_fee_bps
 }
 
+/// Fee on `amount`, rounded up: never zero.
+pub fn fee_of(amount: Int, bps: Int) -> Int {
+  ( amount * bps + 9_999 ) / 10_000
+}
+
+pub fn valid_price_rules(age_ms: Int, validity_ms: Int) -> Bool {
+  and {
+    age_ms >= min_price_age_ms,
+    age_ms <= max_price_age_ms,
+    validity_ms >= min_validity_ms,
+    validity_ms <= max_validity_ms,
+  }
+}
+
 /// Pause rules (lower/upper = tx validity bounds):
 ///  * keep the value unchanged: always;
 ///  * end an active pause early: only by setting it to `lower`;
@@ -86,13 +119,14 @@ pub fn valid_pause_change(current: Int, next: Int, self: Transaction) -> Bool {
 
 pub fn valid_rebalance_rules(r: RebalanceRules) -> Bool {
   and {
-    r.max_trade_bps > 0,
+    r.max_trade_bps >= min_trade_bps_floor,
     r.max_trade_bps <= max_trade_bps_cap,
     r.max_slippage_bps >= 0,
     r.max_slippage_bps <= max_slippage_bps_cap,
     r.min_gap_ms >= min_rebalance_gap_floor_ms,
+    r.min_gap_ms <= max_rebalance_gap_ms,
     r.min_reserve_bps >= 0,
-    r.min_reserve_bps <= 10_000,
+    r.min_reserve_bps <= max_reserve_bps_cap,
   }
 }
 

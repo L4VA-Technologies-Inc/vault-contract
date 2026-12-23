@@ -6,27 +6,31 @@
 //// Buy:       user adds USDCx, receives floor(deposit x supply / NAV) VT;
 ////            every asset priced at the top of its Pyth band.
 //// Redeem:    user burns VT, receives USDCx at the bottom of the bands.
+//// In kind:   user burns VT, receives a share of every asset. No price, no
+////            Pyth, no admin key, not stopped by a pause.
 //// Rebalance: one asset <-> USDCx with a counterparty at the Pyth mid price;
 ////            size, slippage, frequency, USDCx reserve and the asset's
-////            weight cap are checked.
-//// Admin:     pause, fee, price rules, admin key, weight caps (any 0..100%);
-////            rebalance limits only tighter.
-//// Admin can never move assets.
+////            weight cap are checked. Admin AND approver sign.
+//// Admin:     pause, fee, price rules, keys, weight caps (any 0..100%);
+////            rebalance limits only tighter. Admin AND approver sign; either
+////            alone can only start a pause.
+//// Assets leave only through these actions; a single key can move none.
 
 use aiken/collection/dict
 use aiken/collection/list
 use aiken/math/rational
 use basket/basket.{
-  BasketState, Buy, Init, MintAction, RebalanceAction, Redeem, Trade,
-  TradeAction, TreasuryAction, UseAdmin, UseRebalance, UseTrade, fee_paid,
-  has_state, holds_ada, is_ada, mid, min_treasury_lovelace, nav, no_mint, prices,
-  runs, state_name, strip_traded, strip_usdcx, times_bps, treasury_io,
-  treasury_state, units_of, usd, usdcx_of, valid_config, valid_weights,
-  value_usd,
+  BasketState, Buy, Init, MintAction, RebalanceAction, Redeem, RedeemInKind,
+  Trade, TradeAction, TreasuryAction, UseAdmin, UseRebalance, UseTrade, fee_paid,
+  has_state, holds_ada, in_kind_ok, is_ada, mid, min_treasury_lovelace, nav,
+  no_mint, peg_holds, prices, runs, signed, state_name, strip_traded,
+  strip_usdcx, times_bps, treasury_io, treasury_state, units_of, usd, usdcx_of,
+  valid_config, valid_weights, value_usd,
 }
 use basket/limits.{
-  max_price_age_ms, max_validity_ms, narrow_window, sorted_pairs, tightens,
-  valid_fee, valid_pause_change, valid_rebalance_rules,
+  fee_of, max_validity_ms, min_trade_usdcx, min_vt, narrow_window, sorted_pairs,
+  tightens, valid_fee, valid_pause_change, valid_price_rules,
+  valid_rebalance_rules,
 }
 use cardano/address.{Credential, Script}
 use cardano/assets.{PolicyId}
@@ -50,7 +54,11 @@ validator mint(seed: OutputReference) {
         expect s: BasketState = raw
         let c = s.config
         and {
-          initial_vt > 0,
+          initial_vt >= min_vt,
+          // Both keys exist and work: they sign Init.
+          s.admin != s.approver,
+          signed(self, s.admin),
+          signed(self, s.approver),
           valid_config(c, policy_id),
           treasury_hash != policy_id,
           s.vt_supply == initial_vt,
@@ -58,10 +66,7 @@ validator mint(seed: OutputReference) {
           s.last_rebalance_ms == 0,
           valid_fee(s.fee_bps),
           s.fee_address.payment_credential != output.address.payment_credential,
-          s.max_age_ms > 0,
-          s.max_age_ms <= max_price_age_ms,
-          s.max_validity_ms > 0,
-          s.max_validity_ms <= max_validity_ms,
+          valid_price_rules(s.max_age_ms, s.max_validity_ms),
           valid_rebalance_rules(s.rebalance),
           valid_weights(s.max_weights, c),
           output.reference_script == None,
@@ -124,39 +129,46 @@ validator treasury(policy: PolicyId) {
   }
 }
 
-/// Buy / redeem against NAV (withdraw-zero next to the treasury).
+/// Buy / redeem against NAV, or redeem in kind (withdraw-zero next to the
+/// treasury).
 validator trade(policy: PolicyId) {
   withdraw(action: TradeAction, _account: Credential, self: Transaction) {
     let (input, out, s, next) = treasury_io(self, policy)
     let c = s.config
-    let (lower, _) = pyth_price.validity_bounds(self.validity_range)
-    expect lower >= s.paused_until
-    // Only USDCx moves (extra ADA is a donation); only VT is minted or burned.
-    expect strip_usdcx(out.value, c) == strip_usdcx(input.value, c)
-    expect assets.lovelace_of(out.value) >= assets.lovelace_of(input.value)
+    // Only VT is minted or burned.
     expect dict.keys(assets.tokens(self.mint, policy)) == [c.vt_name]
     let minted = assets.quantity_of(self.mint, policy, c.vt_name)
     let usdcx_in = usdcx_of(input.value, c)
     let usdcx_out = usdcx_of(out.value, c)
-    let px = prices(self, s)
+    // Buy and redeem only: not paused, and only USDCx moves (extra ADA is a
+    // donation).
+    let priced = fn() {
+      let (lower, _) = pyth_price.validity_bounds(self.validity_range)
+      expect lower >= s.paused_until
+      expect strip_usdcx(out.value, c) == strip_usdcx(input.value, c)
+      expect assets.lovelace_of(out.value) >= assets.lovelace_of(input.value)
+      prices(self, s)
+    }
     when action is {
       Buy -> {
+        let (px, usdc) = priced()
         let deposit = usdcx_out - usdcx_in
         let vt_out = pyth_price.vt_for_deposit(
           usd(deposit),
           nav(input.value, c, px, pyth_price.price_high),
           s.vt_supply,
         )
-        let fee = deposit * s.fee_bps / 10_000
         and {
-          deposit > 0,
+          peg_holds(usdc, True),
+          deposit >= min_trade_usdcx,
           vt_out > 0,
           minted == vt_out,
           next == BasketState { ..s, vt_supply: s.vt_supply + vt_out },
-          fee_paid(self.outputs, s, fee),
+          fee_paid(self.outputs, policy, s, fee_of(deposit, s.fee_bps)),
         }
       }
       Redeem -> {
+        let (px, usdc) = priced()
         let burned = -minted
         expect burned > 0
         let gross = pyth_price.value_for_redeem(
@@ -165,13 +177,21 @@ validator trade(policy: PolicyId) {
           s.vt_supply,
         )
           |> pyth_price.usd_to_stable_units(6)
-        let fee = gross * s.fee_bps / 10_000
         and {
-          gross > 0,
+          peg_holds(usdc, False),
+          gross >= min_trade_usdcx,
           usdcx_out >= 0,
           usdcx_in - usdcx_out == gross,
           next == BasketState { ..s, vt_supply: s.vt_supply - burned },
-          fee_paid(self.outputs, s, fee),
+          fee_paid(self.outputs, policy, s, fee_of(gross, s.fee_bps)),
+        }
+      }
+      RedeemInKind -> {
+        let burned = -minted
+        and {
+          burned > 0,
+          in_kind_ok(input.value, out.value, s, burned),
+          next == BasketState { ..s, vt_supply: s.vt_supply - burned },
         }
       }
     }
@@ -195,7 +215,7 @@ validator rebalance(policy: PolicyId) {
     let (lower, _) = pyth_price.validity_bounds(self.validity_range)
     expect Some(a) = list.at(c.assets, action.index)
     expect Some(cap_bps) = list.at(s.max_weights, action.index)
-    let px = prices(self, s)
+    let (px, usdc) = prices(self, s)
     expect Some(p) = list.at(px, action.index)
     let units_in = units_of(input.value, a)
     let units_out = units_of(out.value, a)
@@ -244,9 +264,11 @@ validator rebalance(policy: PolicyId) {
       }
     }
     and {
-      // TODO(H-1): approver / multisig model instead of the admin key alone.
-      list.has(self.extra_signatories, s.admin),
+      // Two independent keys: one stolen key cannot trade with itself.
+      signed(self, s.admin),
+      signed(self, s.approver),
       lower >= s.paused_until,
+      peg_holds(usdc, d_units < 0),
       lower >= s.last_rebalance_ms + r.min_gap_ms,
       next == BasketState { ..s, last_rebalance_ms: lower },
       no_mint(self, policy),
@@ -272,20 +294,39 @@ validator rebalance(policy: PolicyId) {
 }
 
 /// Pause, fee, fee address, price rules, rebalance limits (only tighter),
-/// weight caps (any value) and the admin key. Config, supply and the rebalance clock are frozen; assets
-/// stay (ADA may grow).
+/// weight caps (any value) and both keys. Config, supply and the rebalance
+/// clock are frozen; assets stay (ADA may grow).
+/// Admin and approver both sign, and so does every new key. Either of them
+/// alone can start a pause and nothing else.
 validator admin(policy: PolicyId) {
   withdraw(_action: Data, _account: Credential, self: Transaction) {
     let (input, out, s, next) = treasury_io(self, policy)
+    let by_admin = signed(self, s.admin)
+    let by_approver = signed(self, s.approver)
     and {
-      list.has(self.extra_signatories, s.admin),
-      narrow_window(self, s.max_validity_ms),
+      or {
+        and {
+          by_admin,
+          by_approver,
+          next.admin != next.approver,
+          signed(self, next.admin),
+          signed(self, next.approver),
+        },
+        and {
+          by_admin || by_approver,
+          next.paused_until > s.paused_until,
+          next == BasketState { ..s, paused_until: next.paused_until },
+        },
+      },
+      // The constant, not s.max_validity_ms: no setting can block this script.
+      narrow_window(self, max_validity_ms),
       valid_fee(next.fee_bps),
       next.fee_address.payment_credential != out.address.payment_credential,
       valid_pause_change(s.paused_until, next.paused_until, self),
       next == BasketState {
         ..s,
         admin: next.admin,
+        approver: next.approver,
         fee_bps: next.fee_bps,
         fee_address: next.fee_address,
         paused_until: next.paused_until,
@@ -294,10 +335,7 @@ validator admin(policy: PolicyId) {
         rebalance: next.rebalance,
         max_weights: next.max_weights,
       },
-      next.max_age_ms > 0,
-      next.max_age_ms <= max_price_age_ms,
-      next.max_validity_ms > 0,
-      next.max_validity_ms <= max_validity_ms,
+      valid_price_rules(next.max_age_ms, next.max_validity_ms),
       valid_rebalance_rules(next.rebalance),
       tightens(s.rebalance, next.rebalance),
       // Weight caps are configuration (as on the RH vaults): any value 0..100%,
